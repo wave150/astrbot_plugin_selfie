@@ -121,6 +121,8 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             "qzone_budget": {},
             "selfies": [],
             "cos_pending": {},
+            "cos_refs": [],
+            "cos_ref_seq": 0,
             "learn_pending": {},
         }
         self._generating = False
@@ -1154,13 +1156,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         m = STYLE_PREF_PAT.search(text) or STYLE_PREF_PAT2.search(text)
         if not m:
             return "", text
-        word = str(m.group(1) or "").strip()
-        style = STYLE_ALIASES.get(word.lower()) or STYLE_ALIASES.get(word)
-        if not style:
-            for alias, st in STYLE_ALIASES.items():
-                if alias in word.lower():
-                    style = st
-                    break
+        style = STYLE_ALIASES.get(m.group(1).casefold())
         if not style:
             return "", text
         rest = (text[: m.start()] + text[m.end():]).strip(" 　，,。.！!～~、")
@@ -1635,6 +1631,19 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             raise RuntimeError(f"HTTP {r.status_code}")
         return r.json()
 
+    @staticmethod
+    def _requests_text(url: str, *, params: dict | None = None,
+                       headers: dict | None = None, timeout: int = 10) -> str:
+        """同步 requests 取纯文本（图片搜索结果是 HTML，不是 JSON）。"""
+        import requests
+        h = {"User-Agent": BROWSER_UA}
+        if headers:
+            h.update(headers)
+        r = requests.get(url, params=params, headers=h, timeout=timeout)
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code}")
+        return r.text
+
     async def _download_image(self, url: str) -> bytes | None:
         try:
             data = await download_public_image(url, timeout_seconds=30, max_bytes=8 * 1024 * 1024)
@@ -1678,6 +1687,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
                 method="POST",
                 json_body={"keyword": name, "filter": {"nsfw": False}},
                 headers={"User-Agent": BANGUMI_UA},
+                timeout=6,
             )
         except Exception as e:
             logger.info(f"[selfie] Bangumi 搜索失败: {e!r}")
@@ -1710,6 +1720,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
                     "format": "json", "pithumbsize": str(COS_IMAGE_MAX), "redirects": "1",
                 },
                 headers=ua,
+                timeout=6,
             )
             for page in ((data.get("query") or {}).get("pages") or {}).values():
                 thumb = (page.get("thumbnail") or {}).get("source")
@@ -1732,6 +1743,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
                         "pithumbsize": str(COS_IMAGE_MAX), "format": "json",
                     },
                     headers=ua,
+                    timeout=6,
                 )
                 pages = ((data.get("query") or {}).get("pages") or {})
                 items = sorted(pages.values(), key=lambda x: x.get("index") or 99)
@@ -1767,102 +1779,106 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         response = await provider.text_chat(prompt=prompt, image_urls=paths)
         return str(getattr(response, "completion_text", "") or "")
 
-    async def _search_cos_anilist(self, query: str) -> list[dict]:
-        # Independent character index with the actual character and work names
-        data = await asyncio.to_thread(
-            self._requests_json, "https://graphql.anilist.co", method="POST", timeout=5,
-            json_body={"query": "query ($q: String!) { Page(perPage: 5) { characters(search: $q) { name { full native alternative } image { large } media(perPage: 3, sort: POPULARITY_DESC) { nodes { title { romaji english native } } } } } }",
-                       "variables": {"q": query}})
-        rows = []
-        for character in (((data.get("data") or {}).get("Page") or {}).get("characters") or []):
-            names = character.get("name") or {}
-            url = (character.get("image") or {}).get("large")
-            titles = [title for node in (character.get("media") or {}).get("nodes", [])
-                      for title in (node.get("title") or {}).values() if title]
-            for name in (names.get("full"), names.get("native"), *(names.get("alternative") or [])):
-                if name and url:
-                    rows.append({"name": name, "url": url, "source": "anilist", "works": titles})
-        return rows
-
-    async def _search_cos_wikipedia(self, query: str) -> list[dict]:
-        # Search full-text rather than treating the model's query as a page title
-        data = await asyncio.to_thread(
-            self._requests_json, "https://en.wikipedia.org/w/api.php", timeout=5,
-            params={"action": "query", "generator": "search", "gsrsearch": query,
-                    "gsrlimit": "4", "prop": "pageimages", "piprop": "thumbnail",
-                    "pilicense": "any", "pithumbsize": "800", "format": "json"})
-        rows = []
-        for page in ((data.get("query") or {}).get("pages") or {}).values():
-            url = (page.get("thumbnail") or {}).get("source")
-            if page.get("title") and url:
-                rows.append({"name": page["title"], "url": url, "source": "wikipedia"})
-        return rows
-
-    async def _search_cos_web_images(self, query: str) -> list[dict]:
-        # Only use the user's already enabled AstrBot image-search service
-        settings = self.context.get_config().get("provider_settings") or {}
-        if (not settings.get("web_search") or settings.get("websearch_provider") != "serpapi"
-                or not settings.get("websearch_serpapi_key")):
-            return []
+    async def _search_so_images(self, query: str) -> list[dict]:
+        """360 图片搜索（国内可直连），返回图片直链。"""
         try:
-            from astrbot.core.tools.web_search_tools import _serpapi_request
-            data = await asyncio.wait_for(
-                _serpapi_request(settings, {"q": query}, engine="google_images_light"), timeout=7)
-        except Exception:
-            # External backend exceptions may contain credentials in request URLs
-            logger.debug("[selfie] AstrBot 图片搜索未返回结果，继续尝试百科来源")
+            data = await asyncio.to_thread(
+                self._requests_json, "https://image.so.com/j", timeout=6,
+                params={"q": query, "src": "srp", "sn": "0", "pn": "20"},
+                headers={"User-Agent": BROWSER_UA, "Referer": "https://image.so.com/"})
+        except Exception as e:
+            logger.info(f"[selfie] 360 图片搜索失败: {e!r}")
             return []
         rows = []
-        for item in (data.get("images_results") or [])[:6]:
+        for item in (data.get("list") or [])[:12]:
             if not isinstance(item, dict):
                 continue
-            url = item.get("original") or item.get("thumbnail")
-            if isinstance(url, str) and url.startswith(("https://", "http://")) and item.get("title"):
-                rows.append({"name": str(item["title"]), "url": url, "source": "serpapi-image"})
+            url = item.get("img") or item.get("thumb")
+            if isinstance(url, str) and url.startswith(("http://", "https://")):
+                rows.append({"name": query, "url": url, "source": "so-image"})
+        return rows
+
+    async def _search_bing_images(self, query: str) -> list[dict]:
+        """必应中国图片搜索（国内可直连），从结果页取图片直链。"""
+        try:
+            text = await asyncio.to_thread(
+                self._requests_text, "https://cn.bing.com/images/async", timeout=6,
+                params={"q": query, "first": "0", "count": "20", "mkt": "zh-CN",
+                        "adlt": "off"},
+                headers={"User-Agent": BROWSER_UA})
+        except Exception as e:
+            logger.info(f"[selfie] 必应图片搜索失败: {e!r}")
+            return []
+        urls = re.findall(r'murl&quot;:&quot;(.*?)&quot;', text)
+        if not urls:
+            urls = re.findall(r'"murl":"(.*?)"', text)
+        rows, seen = [], set()
+        for url in urls:
+            url = url.replace("&amp;", "&").strip()
+            if not url.startswith(("http://", "https://")) or url in seen:
+                continue
+            seen.add(url)
+            rows.append({"name": query, "url": url, "source": "bing-image"})
+            if len(rows) >= 12:
+                break
         return rows
 
     async def _search_cos_quick_candidates(self, name: str, *, excluded_urls=()) -> list[dict]:
-        # The model supplies the query, including work/outfit where known
-        tasks = {asyncio.create_task(self._search_bangumi(name)),
-                 asyncio.create_task(self._search_moegirl(name)),
-                 asyncio.create_task(self._search_cos_anilist(name)),
-                 asyncio.create_task(self._search_cos_wikipedia(name)),
-                 asyncio.create_task(self._search_cos_web_images(name))}
+        # The model supplies the query, including work/outfit where known.
+        # 只用国内能直连的来源：萌娘百科、360 图片、必应中国。
+        # Bangumi、AniList、维基百科、Google 图片在国内直连不稳定，已移除
+        sources = {
+            "moegirl": self._search_moegirl,
+            "so-image": self._search_so_images,
+            "bing-image": self._search_bing_images,
+        }
+        tasks = {asyncio.create_task(fn(name)): key for key, fn in sources.items()}
         try:
-            while tasks:
-                done, pending = await asyncio.wait(tasks, timeout=8, return_when=asyncio.FIRST_COMPLETED)
-                if not done:
-                    raise asyncio.TimeoutError("角色搜索网站响应超时")
-                rows = []
-                for task in done:
-                    try:
-                        rows.extend(task.result())
-                    except Exception as exc:
-                        logger.debug(f"[selfie] 角色搜索来源失败: {exc!r}")
-                # 不让快速但不相干的结果截住另一个来源
-                normalized = re.sub(r"[\W_]", "", name).casefold()
-                def eligible(row):
-                    title = re.sub(r"[\W_]", "", str(row.get("name") or "")).casefold()
-                    return row.get("url") not in excluded_urls and (
-                        row.get("source") == "serpapi-image" or
-                        bool(normalized and title and (normalized in title or title in normalized)))
-                rows = [row for row in rows if eligible(row)]
-                if rows:
-                    # Give a second source a short chance, so a rejected or poor
-                    # first image does not always hide the other site's photo.
-                    if pending:
-                        extra, _ = await asyncio.wait(pending, timeout=1.0)
-                        for task in extra:
-                            try:
-                                rows.extend(row for row in task.result() if eligible(row))
-                            except Exception as exc:
-                                logger.debug(f"[selfie] 角色搜索来源失败: {exc!r}")
-                    # Reserve room for another source under the per-query image budget
-                    primary = rows[0]
-                    return [primary, *sorted((row for row in rows if row is not primary),
-                                             key=lambda row: row.get("source") == primary.get("source"))]
-                tasks = pending
-            return []
+            # 等所有来源，但最多 4 秒：快的来源先到，慢的/被墙的也不拖住整次搜索
+            done, pending = await asyncio.wait(set(tasks), timeout=4.0)
+            if not done:
+                raise asyncio.TimeoutError("角色搜索网站响应超时")
+            rows, seen, counts = [], set(), {}
+            for task in done:
+                key = tasks[task]
+                try:
+                    source = task.result()
+                except Exception as exc:
+                    logger.debug(f"[selfie] 角色搜索来源 {key} 失败: {exc!r}")
+                    continue
+                counts[key] = len(source)
+                for row in source:
+                    url = row.get("url")
+                    if not url or url in excluded_urls or url in seen:
+                        continue
+                    seen.add(url)
+                    if row.get("source") not in sources:
+                        row = {**row, "source": key}
+                    rows.append(row)
+            logger.info(f"[selfie] cos 搜图「{name}」各来源结果数: {counts}")
+            normalized = re.sub(r"[\W_]", "", name).casefold()
+
+            def matched(row):
+                title = re.sub(r"[\W_]", "", str(row.get("name") or "")).casefold()
+                return row.get("source") == "serpapi-image" or bool(
+                    normalized and title and (normalized in title or title in normalized))
+
+            # 每个来源先各出一张，再轮流补第二、第三张：避免萌娘一家占满候选，
+            # 也保证 360 / 必应这些图片来源都能轮到
+            buckets = {key: [] for key in sources}
+            for row in rows:
+                buckets.setdefault(row.get("source"), []).append(row)
+            for bucket in buckets.values():
+                bucket.sort(key=lambda row: 0 if matched(row) else 1)
+            ordered = []
+            for index in range(12):
+                for key in sources:
+                    bucket = buckets.get(key) or []
+                    if index < len(bucket):
+                        ordered.append(bucket[index])
+                        if len(ordered) >= 12:
+                            return ordered
+            return ordered
         finally:
             for task in tasks:
                 if not task.done():
@@ -1886,7 +1902,8 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             result = await search_cos_images(
                 request, chat=self._cos_search_chat, search=search,
                 download=self._download_image, store=store, rejected=rejected)
-            logger.info(f"[selfie] 智能 cos 搜索「{name}」: {result.reason}，{len(result.items)} 张候选")
+            logger.info(f"[selfie] 智能 cos 搜索「{name}」: {result.reason}，"
+                        f"{len(result.items)} 张候选（{result.items[0].get('source') if result.items else '无'}）")
             if not result.items:
                 messages = {
                     "timeout": "这次找角色图等得有点久，先停下了，可以补充作品名后再试",
@@ -1896,6 +1913,8 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
                     "no_model": "没有可用的角色识别模型，请在 AstrBot 配置图片转述模型",
                     "model_error": "角色识别模型调用失败，请查看 AstrBot 的模型调用日志",
                     "parse_error": "角色识别模型没有返回有效结果，可以补充作品或角色全名后重试",
+                    "exhausted": ("我这边能搜到的「" + name + "」图就这几张，都发给你看过了，"
+                                  "再换也是同一批；可以补充作品名、服装描述，或者直接说是别的角色"),
                 }
                 raise ValueError(messages.get(result.reason,
                     f"暂时没找到能下载并发给你确认的「{name}」候选图，可以补充作品名或服装描述后再找"))
@@ -2166,6 +2185,14 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         """cosplay 是否连头发一起换成角色的（配置项 cos_hair_from_character）。"""
         return bool(self._cfg("cos_hair_from_character", True))
 
+    def _cos_face_priority(self) -> bool:
+        """cos 出图是否只贴她自己的参考图（配置项 cos_face_priority）。
+
+        两张参考图（她 + 角色图）时，模型很容易把两张脸融合，脸就不像她了。
+        打开这个开关后角色图只用来写服装/发型描述，不贴进生图请求，脸最稳。
+        """
+        return bool(self._cfg("cos_face_priority", True))
+
     def _cosplay_look(self, cos_name: str, costume_desc: str) -> dict:
         """cos 时换服装和配饰。
 
@@ -2218,6 +2245,10 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             "照片里人物的脸必须和参考图完全一致，是同一张脸的一比一复刻——"
             "眼睛大小和眼距、鼻子、嘴型、脸型轮廓、下颌线和肤色都严格照参考图，"
             "不许换脸、不许美颜、不许改五官。"
+            + ("即使发型、发色和头发长度按 cos 角色改了，脸型轮廓、五官比例和肤色"
+               "也必须还是参考图里同一个人，不能因为换了发型就换成另一张脸；"
+               "如果脸和服装冲突，宁可服装略有偏差也要保住这张脸。"
+               if hair_from_character else "")
         )
 
     @staticmethod
@@ -2366,10 +2397,12 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         """优先「她自己 + 角色图」双图生成；单图站点 / 双图失败退回先描述服装再单图生成。"""
         cos_name = str(entry.get("name") or "")
         char_path = str(entry.get("path") or "")
-        # 角色图只是第二张参考图；第一张必须是她自己的参考图，否则会被当成「没有参考图」
+        # 角色图只是第二张参考图；第一张必须是她自己的参考图，否则会被当成「没有参考图」。
+        # cos_face_priority 打开时干脆不贴角色图：两图参考最容易把脸带偏成别人。
         self_ref = self._cos_self_ref(scene, style)
         two = bool(char_path and os.path.exists(char_path)
-                   and self_ref and self._site_max_refs() >= 2)
+                   and self_ref and self._site_max_refs() >= 2
+                   and not self._cos_face_priority())
         refs = ({"main_refs": (self_ref, char_path), "backup_refs": (self_ref,)}
                 if two else {"main_refs": (self_ref,), "backup_refs": (self_ref,)})
         prompt = self._cosplay_prompt(
@@ -2391,6 +2424,52 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         )
         return await self._generate(prompt2, model, style, look2.get("negative_extra"),
                                     main_refs=(self_ref,), backup_refs=(self_ref,))
+
+    def _remember_cos_ref(self, item: dict, umo: str, sender: str,
+                          mode: str, cue) -> int:
+        """记住一张发出去的候选图，返回它的引用编号（后面「参考图 #N」用）。"""
+        seq = int(self.state.get("cos_ref_seq") or 0) + 1
+        self.state["cos_ref_seq"] = seq
+        refs = [row for row in (self.state.get("cos_refs") or []) if isinstance(row, dict)]
+        refs.append({"id": seq, "umo": str(umo or ""), "sender": str(sender or ""),
+                     "ts": self.clock.time(), "name": item.get("name") or "",
+                     "work": item.get("work") or "", "path": item.get("path") or "",
+                     "mode": mode, "cue": cue if isinstance(cue, dict) else {}})
+        cutoff = self.clock.time() - COS_REF_TTL
+        refs = [row for row in refs if float(row.get("ts") or 0) >= cutoff][-60:]
+        self.state["cos_refs"] = refs
+        self._save_state()
+        return seq
+
+    def _quoted_cos_ref(self, event) -> dict | None:
+        """用户引用的如果是我发过的候选图，找出对应的那条记录。"""
+        try:
+            components = list(getattr(event.message_obj, "message", []) or [])
+        except Exception:
+            return None
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        sender = str(event.get_sender_id())
+        cutoff = self.clock.time() - COS_REF_TTL
+        for component in components:
+            if type(component).__name__ != "Reply":
+                continue
+            quoted_text = str(getattr(component, "message_str", "")
+                              or getattr(component, "text", "") or "")
+            match = re.search(r"参考图\s*#?\s*(\d+)", quoted_text)
+            if not match:
+                continue
+            ref_id = int(match.group(1))
+            for ref in reversed(self.state.get("cos_refs") or []):
+                if not isinstance(ref, dict) or int(ref.get("id") or 0) != ref_id:
+                    continue
+                if (str(ref.get("sender")) != sender or str(ref.get("umo")) != umo
+                        or float(ref.get("ts") or 0) < cutoff):
+                    continue
+                path = str(ref.get("path") or "")
+                if not path or not os.path.exists(path):
+                    continue
+                return ref
+        return None
 
     async def _start_cos_request(self, event, sender: str, cos_name: str,
                                  mode: str = "selfie", cue: dict | None = None, *, rejected=()) -> None:
@@ -2441,11 +2520,17 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             }
             self._save_state()
             first = candidates[0]
+            ref_id = self._remember_cos_ref(first, umo, str(sender), mode, cue)
+            extra = (f"（这次一共找到 {len(candidates)} 张备选）"
+                     if len(candidates) > 1 else "")
             await event.send(MessageChain([
                 Image.fromFileSystem(first["path"]),
                 Plain(f"这是按「{first['name']}」" +
                       (f" · {first['work']}" if first.get('work') else "") +
-                      "找到的候选图，你看是想要的角色和服装吗？（回「是」开始 cos；回「不是」换一张，也可以补充作品或服装描述重新找）"),
+                      f"找到的候选图{extra}（参考图 #{ref_id}），你看是想要的角色和服装吗？"
+                      "（回「是」就按这张开始 cos；回「换一张」看下一张；"
+                      "都不对就说「不是，她应该是…」补充作品或服装描述，我按新条件重搜）"
+                      "以后引用某张候选回「是」，就用被引用的那张生图"),
             ]))
             logger.info(f"[selfie] cos 候选已发送: {first['name']}（{first.get('source')}）")
         except ValueError as e:
@@ -2480,11 +2565,41 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         text = self._clean_text(event)
         refinement = self._cos_refinement_query(pending, text)
         if bool(self._cfg("cos_smart_search", True)):
-            rejected = list(pending.get("rejected") or [])
+            rejected = [row for row in (pending.get("rejected") or []) if isinstance(row, dict)]
             candidates = pending.get("candidates") or []
             idx = int(pending.get("idx") or 0)
             if 0 <= idx < len(candidates):
                 rejected.append(candidates[idx])
+            if not refinement:
+                # 同一次搜索里还有没给她看过的候选：先换这些，不用重新调模型和搜索，
+                # 不然「换一张」经常因为旧图都被排除而变成「找不到了」
+                for nxt in range(idx + 1, len(candidates)):
+                    item = candidates[nxt]
+                    pending.update(idx=nxt, ts=self.clock.time(), rejected=rejected)
+                    self.state["cos_pending"] = pending
+                    self._save_state()
+                    ref_id = self._remember_cos_ref(
+                        item, pending.get("umo"), str(event.get_sender_id()),
+                        str(pending.get("mode") or "selfie"),
+                        pending.get("cue") if isinstance(pending.get("cue"), dict) else None)
+                    await event.send(MessageChain([
+                        Image.fromFileSystem(item["path"]),
+                        Plain(f"那这张呢？「{item['name']}」" +
+                              (f" · {item['work']}" if item.get('work') else "") +
+                              f"（参考图 #{ref_id}；回「是」用这张开始 cos；"
+                              "回「换一张」看下一张；都不对就说「不是，她应该是…」补充条件）"),
+                    ]))
+                    return
+                # 这一批候选全部看过了：不再自动重搜，提醒对方补充条件
+                pending.update(ts=self.clock.time(), rejected=rejected)
+                self.state["cos_pending"] = pending
+                self._save_state()
+                await event.send(MessageChain([
+                    Plain(f"这次找到的 {len(candidates)} 张都看完了，都不像吗？"
+                          "如果都不是，请详细说明补充条件，比如作品名、服装版本、更准确的译名，"
+                          "我按你说的重新搜（回「不是，她应该是……」）")
+                ]))
+                return
             await self._start_cos_request(
                 event, str(event.get_sender_id()), refinement or str(pending.get("query") or ""),
                 str(pending.get("mode") or "selfie"),
@@ -2519,7 +2634,8 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             self.state["cos_pending"] = {}
             self._save_state()
             await event.send(MessageChain([
-                Plain("搜到的几张都不是吗……那你告诉我更准确的名字（日文/英文名也行）")
+                Plain("这次找到的几张都看完了，都不像吗？如果都不是，"
+                      "请详细说明补充条件，比如作品名、服装版本或更准确的译名（日文 / 英文名也行）")
             ]))
             return
         pending["idx"] = idx
@@ -2535,16 +2651,29 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
 
     async def _handle_cos_confirmation(self, event, text: str) -> bool:
         """处理「是不是这个角色」的回复。返回 True 表示已消费这条消息。"""
+        core = re.sub(r"[吧呢啊嘛呀哦的啦~。!?，,.\s]+$", "", text.strip())
         pending = self.state.get("cos_pending")
-        if not isinstance(pending, dict) or not pending.get("query"):
-            return False
-        if pending.get("umo") != str(getattr(event, "unified_msg_origin", "") or ""):
-            return False
-        if str(pending.get("sender")) != str(event.get_sender_id()):
-            return False
-        if self.clock.time() - float(pending.get("ts") or 0) > COS_PENDING_TTL:
+        same_session = (isinstance(pending, dict) and bool(pending.get("query"))
+                        and pending.get("umo") == str(getattr(event, "unified_msg_origin", "") or "")
+                        and str(pending.get("sender")) == str(event.get_sender_id()))
+        expired = (same_session
+                   and self.clock.time() - float(pending.get("ts") or 0) > COS_PENDING_TTL)
+        if expired:
             self.state["cos_pending"] = {}
             self._save_state()
+        valid = same_session and not expired
+        # 引用某张候选图并回「是」：用被引用的那张，哪怕这批对话已经结束
+        quoted = self._quoted_cos_ref(event)
+        if quoted and COS_YES_PAT.fullmatch(core):
+            if not bool(self._cfg("cos_enabled", True)):
+                return False
+            return await self._confirm_cos_candidate(
+                event,
+                {"name": quoted.get("name") or "角色", "work": quoted.get("work") or "",
+                 "path": quoted.get("path") or "", "source": "quoted"},
+                str(quoted.get("mode") or "selfie"),
+                quoted.get("cue") if isinstance(quoted.get("cue"), dict) else None)
+        if not valid:
             return False
         # 先处理带补充说明的纠正，不能被长度限制或宽泛的「是」匹配吞掉
         if self._cos_refinement_query(pending, text):
@@ -2567,7 +2696,6 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
                 pending.get("cue") if isinstance(pending.get("cue"), dict) else None,
             )
             return True
-        core = re.sub(r"[吧呢啊嘛呀哦的啦~。!?，,.\s]+$", "", text.strip())
         if COS_NO_PAT.search(core) or core in ("不", "否", "换一张", "再换一张", "再找找"):
             await self._next_cos_candidate(event)
             return True
@@ -2583,6 +2711,10 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         cand = candidates[idx]
         mode = str(pending.get("mode") or "selfie")
         cue = pending.get("cue") if isinstance(pending.get("cue"), dict) else None
+        return await self._confirm_cos_candidate(event, cand, mode, cue)
+
+    async def _confirm_cos_candidate(self, event, cand: dict, mode: str, cue) -> bool:
+        """按选定的候选图开始 cos：自拍或特写。"""
         self.state["cos_pending"] = {}
         self._save_state()
         sender = str(event.get_sender_id())
@@ -2688,7 +2820,8 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             # 角色图只是第二张参考图；第一张必须是她自己的参考图，否则会被当成「没有参考图」
             self_ref = self._cos_self_ref(scene, style)
             cos_two = bool(char_path and os.path.exists(char_path)
-                           and self_ref and self._site_max_refs() >= 2)
+                           and self_ref and self._site_max_refs() >= 2
+                           and not self._cos_face_priority())
             cos_refs = ({"main_refs": (self_ref, char_path), "backup_refs": (self_ref,)}
                         if cos_two else
                         {"main_refs": (self_ref,), "backup_refs": (self_ref,)})
@@ -5894,6 +6027,51 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
     # ------------------------------------------------------------------
     # QQ 空间自动发带图说说
     # ------------------------------------------------------------------
+    def _qzone_hours(self) -> tuple[int, int]:
+        """自动发说说的时段（配置项 qzone_hour_start / qzone_hour_end）。"""
+        try:
+            start = int(self._cfg("qzone_hour_start", QZONE_HOUR_START))
+            end = int(self._cfg("qzone_hour_end", QZONE_HOUR_END))
+        except Exception:
+            start, end = QZONE_HOUR_START, QZONE_HOUR_END
+        start, end = min(23, max(0, start)), min(23, max(0, end))
+        if end <= start:
+            return QZONE_HOUR_START, QZONE_HOUR_END
+        return start, end
+
+    def _qzone_in_window(self, ts: float) -> bool:
+        start, end = self._qzone_hours()
+        return start <= self.clock.localtime(ts).tm_hour < end
+
+    def _qzone_window_start(self, ts: float) -> float:
+        """ts 之后最近的一个时段开始时间（当天还没到就是当天，否则次日）。"""
+        start, _ = self._qzone_hours()
+        lt = self.clock.localtime(ts)
+        day = self.clock.strftime(
+            "%Y-%m-%d", lt if lt.tm_hour < start else self.clock.localtime(ts + 86400))
+        return self.clock.mktime(self.clock.strptime(
+            day + f" {start:02d}:00", "%Y-%m-%d %H:%M"))
+
+    def _qzone_next_at(self, days: float) -> float:
+        """下一次自动发说说的时间：落在白天时段内的随机时刻。"""
+        start, end = self._qzone_hours()
+        now = self.clock.time()
+        base = now + max(0.0, float(days)) * 86400
+        hour = self.rng.randrange(start, end)
+        minute = self.rng.randrange(60)
+        day = self.clock.strftime("%Y-%m-%d", self.clock.localtime(base))
+        when = self.clock.mktime(self.clock.strptime(
+            f"{day} {hour:02d}:{minute:02d}", "%Y-%m-%d %H:%M"))
+        if when <= now:
+            day = self.clock.strftime("%Y-%m-%d", self.clock.localtime(base + 86400))
+            when = self.clock.mktime(self.clock.strptime(
+                f"{day} {hour:02d}:{minute:02d}", "%Y-%m-%d %H:%M"))
+        return when
+
+    def _qzone_retry_at(self, ts: float) -> float:
+        """失败重试：白天就一小时后重试，半夜就等下一个时段开始。"""
+        return ts if self._qzone_in_window(ts) else self._qzone_window_start(ts)
+
     async def _qzone_loop(self) -> None:
         await asyncio.sleep(60)
         while True:
@@ -5998,7 +6176,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         if not force:
             self._bump_qzone_budget()
         days = self.rng.uniform(QZONE_MIN_DAYS, QZONE_MAX_DAYS)
-        self.state["next_qzone_at"] = self.clock.time() + days * 86400
+        self.state["next_qzone_at"] = self._qzone_next_at(days)
         self._save_state()
         return True
 
@@ -6009,18 +6187,23 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         except Exception:
             next_at = 0
         if not next_at:
-            self.state["next_qzone_at"] = now + self.rng.uniform(
-                QZONE_MIN_DAYS, QZONE_MAX_DAYS
-            ) * 86400
+            self.state["next_qzone_at"] = self._qzone_next_at(
+                self.rng.uniform(QZONE_MIN_DAYS, QZONE_MAX_DAYS))
             self._save_state()
             return
         if now < next_at:
+            # 旧版本留下的时间点可能正好在半夜，发现就挪到下一个白天时段
+            if not self._qzone_in_window(next_at):
+                self.state["next_qzone_at"] = self._qzone_window_start(next_at)
+                self._save_state()
+            return
+        if not self._qzone_in_window(now):
+            # 半夜到期也先不打扰，等白天时段再发
+            self.state["next_qzone_at"] = self._qzone_window_start(now + 1)
+            self._save_state()
             return
         if not self._qzone_budget_left():
-            tomorrow = self.clock.strftime("%Y-%m-%d", self.clock.localtime(now + 86400))
-            self.state["next_qzone_at"] = self.clock.mktime(
-                self.clock.strptime(tomorrow + " 10:30", "%Y-%m-%d %H:%M")
-            ) + self.rng.randint(0, 3600)
+            self.state["next_qzone_at"] = self._qzone_next_at(1.0)
             self._save_state()
             return
         ok = False
@@ -6029,7 +6212,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         except Exception as e:
             logger.error(f"[selfie] 自动空间说说失败: {e!r}")
         if not ok:
-            self.state["next_qzone_at"] = now + 3600
+            self.state["next_qzone_at"] = self._qzone_retry_at(now + 3600)
             self._save_state()
 
     async def terminate(self) -> None:

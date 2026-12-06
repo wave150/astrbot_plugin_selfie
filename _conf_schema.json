@@ -107,6 +107,18 @@
     "description": "空间配图模型",
     "hint": "QQ 空间配图用的模型，默认和自拍一致（同样贴三视图）"
   },
+  "qzone_hour_start": {
+    "type": "int",
+    "default": 9,
+    "description": "空间说说最早时段",
+    "hint": "自动发带图说说只在这个时段内发：起始小时（0-23），默认 9 点。默认 9-22 点，不会半夜发"
+  },
+  "qzone_hour_end": {
+    "type": "int",
+    "default": 22,
+    "description": "空间说说最晚时段",
+    "hint": "自动发带图说说的结束小时（0-23，不含这一小时），默认 22 点。和起始小时一起决定随机发布时间"
+  },
   "selfie_probability": {
     "type": "float",
     "default": 0.7,
@@ -164,6 +176,12 @@
     "default": true,
     "description": "cos 连头发一起换",
     "hint": "开启后 cosplay 照片的头发颜色、发型和长度跟 cos 角色走，不再用她自己参考图里的头发，脸仍然是她自己的；关掉则只换角色的服装和配饰，头发保持她自己参考图里的样子"
+  },
+  "cos_face_priority": {
+    "type": "bool",
+    "default": true,
+    "description": "cos 优先保脸",
+    "hint": "开启后 cos 生图只贴你自己的参考图，角色的服装、配饰和发型改成文字描述——同时贴角色图时模型很容易被角色图带偏、把脸画成别人。服装细节可能和角色图略有出入；关掉则同时贴角色图，服装更准但脸可能不像本人"
   },
   "closeup_enabled": {
     "type": "bool",

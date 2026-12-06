@@ -23,6 +23,10 @@ QZONE_DAILY_MAX = 2          # 空间说说每天最多发几张图（和成员�
 DEFAULT_PROB = 0.7
 QZONE_MIN_DAYS = 2
 QZONE_MAX_DAYS = 4
+# 自动发说说只落在白天时段：以前是「上次发完 + N 天」，时间点会一直卡在
+# 第一次触发的那一刻（插件半夜启动就永远是半夜发），这里改成时段内随机。
+QZONE_HOUR_START = 9
+QZONE_HOUR_END = 22
 SCENE_LOCK_SECONDS = 3600
 WEATHER_CACHE_SECONDS = 1800
 # 市内跨区移动时，有多大概率需要坐地铁/公交中转
@@ -441,6 +445,8 @@ BANGUMI_CHAR_API = "https://api.bgm.tv/v0/search/characters"
 MOEGIRL_API = "https://zh.moegirl.org.cn/api.php"
 COS_IMAGE_MAX = 800
 COS_PENDING_TTL = 600
+# 用户引用之前发过的候选图回「是」时，能回溯多久（一天）
+COS_REF_TTL = 86400
 COS_MAX_CANDIDATES = 4
 COS_PAT = re.compile(
     r"(?:cosplay|cos|扮成|扮演|角色扮演|cos成|出cos)\s*"
@@ -462,13 +468,17 @@ COS_KEYWORD_PAT = re.compile(r"cos", re.I)
 _STYLE_PREF_ALIAS_RE = "|".join(
     re.escape(alias) for alias in sorted(STYLE_ALIASES, key=len, reverse=True)
 )
+_STYLE_PREF_SUFFIX_RE = r"\s*(?:画风|风格)"
+_STYLE_PREF_TARGET_RE = r"(" + _STYLE_PREF_ALIAS_RE + r")(?:" + _STYLE_PREF_SUFFIX_RE + r")?"
+_STYLE_SWITCH_VERB_RE = r"(?:改成|改为|换成|变成|切换到|切换成|切换为|设置为|设为|调成)"
 STYLE_PREF_PAT = re.compile(
-    r"(?:自拍|拍照|照片)?(?:的)?(?:风格|画风)\s*"
-    r"(?:改成|改为|换成|变成|设为|设置为|调成)\s*(" + _STYLE_PREF_ALIAS_RE + r")",
+    r"(?:自拍|拍照|照片)?(?:的)?(?:(?:风格|画风)(?:偏好)?|偏好)\s*"
+    + _STYLE_SWITCH_VERB_RE + r"\s*" + _STYLE_PREF_TARGET_RE,
     re.IGNORECASE,
 )
 STYLE_PREF_PAT2 = re.compile(
-    r"(?:以后(?:都)?(?:用|要|给我拍|拍)|(?:我)?喜欢)\s*(" + _STYLE_PREF_ALIAS_RE + r")",
+    r"(?:以后(?:都)?(?:用|要|给我拍|拍)|(?:我)?喜欢|^(?:请|帮我)?\s*" + _STYLE_SWITCH_VERB_RE + r")\s*"
+    + _STYLE_PREF_TARGET_RE,
     re.IGNORECASE,
 )
 # 「去 xx 拍一张」「换个场景 / 换背景」——她不被要求改地点

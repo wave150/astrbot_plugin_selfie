@@ -9,8 +9,10 @@ returns a local path string. ``rejected`` accepts previous result items or other
 mappings containing a rejected URL and/or SHA-256 hex digest. The caller owns URL
 validation/SSRF protection, byte limits, safe storage and cleanup of rejected
 images. Model-suggested links are untrusted candidates, subject to the same
-safe downloader as search results. The model ranks candidates; only the user
-confirms the character and outfit before generation.
+safe downloader as search results. The caller's ``search`` callback returns
+results in the built-in source order, every source contributes candidates, and
+the vision model only ranks the downloaded images; only the user confirms the
+character and outfit before generation.
 """
 from __future__ import annotations
 
@@ -24,6 +26,9 @@ import re
 import unicodedata
 from typing import Dict, List
 from urllib.parse import urlsplit
+
+# How many downloadable candidates one search cycle offers the user.
+COS_CANDIDATE_TARGET = 5
 
 
 @dataclass
@@ -76,7 +81,7 @@ def _normalize(value):
 def _identity(response):
     data = _json(response)
     required = {"canonical_name", "work", "aliases"}
-    if not required <= data.keys() or data.keys() - required - {"search_queries", "image_urls"}:
+    if not required <= data.keys() or data.keys() - required - {"original_name", "search_queries", "image_urls"}:
         raise ValueError("invalid identity fields")
     if not _text(data["canonical_name"]) or not _text(data["work"], empty=True):
         raise ValueError("invalid identity")
@@ -86,6 +91,9 @@ def _identity(response):
         raise ValueError("invalid aliases")
     if not isinstance(queries, list) or len(queries) > 3:
         raise ValueError("invalid search queries")
+    links = data.get("image_urls", [])
+    if not isinstance(links, list) or any(not isinstance(link, str) for link in links):
+        raise ValueError("invalid image urls")
     if any(not _text(label) or not _normalize(label)
            for label in [data["canonical_name"], *aliases, *queries]):
         raise ValueError("invalid identity label or search query")
@@ -102,7 +110,7 @@ def _model_image_candidates(value, name):
     if not isinstance(value, list):
         return []
     rows = []
-    for link in value[:3]:
+    for link in value[:COS_CANDIDATE_TARGET]:
         if not _text(link, 2048) or any(c.isspace() for c in link):
             continue
         try:
@@ -119,6 +127,9 @@ def _model_image_candidates(value, name):
 
 def _source_title_matches(title, labels, fragments, work, source, source_works):
     normalized = _normalize(title)
+    if source in ("so-image", "bing-image"):
+        # 这两路是把我们发出去的查询词原样带回，标题里带角色名就算命中
+        return any(label and label in normalized for label in labels)
     if normalized in labels:
         if normalized not in fragments:
             return True
@@ -182,10 +193,13 @@ async def _bounded(awaitable, timeout):
 
 async def search_cos_images(user_request, *, chat, search, download, store,
                             total_timeout=60.0, chat_timeout=15.0, rejected=()):
-    """Return one suggested image for the user to confirm, not an identity verdict.
+    """Return up to five candidates (most likely first) for the user to confirm.
 
-    Collect up to four candidates and ask the model to pick the most likely
-    one. A lone candidate or failed ranking does not block user review.
+    The ``search`` callback performs the web image search and returns results
+    already ordered by the caller's source priority; the plugin downloads them
+    in that order and the vision model only ranks what was downloaded. Only the
+    user confirms the character and outfit. All candidates are returned so a
+    rejected picture can be replaced by the next one without another search.
     Searches/downloads have 10s/8s timeouts; cancellation always propagates.
     Pass earlier items as ``rejected`` to skip previously rejected URLs and
     byte-identical downloads. Storage lifetime belongs to the caller.
@@ -215,6 +229,20 @@ async def search_cos_images(user_request, *, chat, search, download, store,
         return CosSearchResult(reason="callback_error")
 
 
+def _original_name(request, proposed):
+    # Never promote a spelling invented by the model (or taken from search hints)
+    # to the literal search. On refinements the model chooses the latest explicit
+    # name, or retains the original if the user only corrected the work/outfit.
+    request = request.partition("\n用户配置的搜索偏好：")[0].strip()
+    if _text(proposed) and _normalize(proposed) and proposed.strip() in request:
+        return proposed.strip()
+    # Ordinary plugin calls pass the detected name alone. Keep it even if the
+    # model only returns the corrected official spelling or omits original_name.
+    if re.fullmatch(r"[\w .·・'’\-]{1,80}", request) and _normalize(request):
+        return request
+    return ""
+
+
 async def _pipeline(request, chat, search, download, store, chat_timeout, exclusions, deadline):
     def remaining():
         return max(0.0, deadline - asyncio.get_running_loop().time())
@@ -227,8 +255,10 @@ async def _pipeline(request, chat, search, download, store, chat_timeout, exclus
 
     prompt = (
         "为用户要找的cosplay角色消歧并制定实际图片搜索关键词，只输出严格JSON对象："
-        'canonical_name:string, work:string, aliases:array[string], search_queries:array[string], image_urls:array[string]。'
+        'original_name:string, canonical_name:string, work:string, aliases:array[string], search_queries:array[string], image_urls:array[string]。'
+        "original_name逐字摘录用户写的角色名，不要纠错、翻译或加作品名；只改作品或服装时保留原名字，无法摘录则留空。"
         "canonical_name优先用具体版本的官方全名（含姓氏等区分身份的部分），不要只是复述简称。"
+        "可识别错别字、异体字、常见音译，例如蛇食梦子对应蛇喰梦子，但不要因字形相近而换成不同角色。"
         "名字允许中英日；aliases只列同一个具体身份确切、可区分同名者的全名译写，"
         "不要列简称、称号、其他人物、不同版本或作品名。若只知道单名且那是官方全名则保留。"
         "search_queries按命中可能性排序，最多3条，将角色全名与作品的常见称呼、"
@@ -237,7 +267,7 @@ async def _pipeline(request, chat, search, download, store, chat_timeout, exclus
         "search_hint只作次要搜索偏好，不能覆盖明确角色/作品/服装。"
         "只有在没有明确作品要求时才可根据简称推断最可能的作品；"
         "用户明确指定的作品、版本和服装绝不可被模型推测覆盖，不确定的作品用空字符串。"
-        "image_urls是备用候选：若确知可公开访问的角色图片HTTPS直链，最多给3条；"
+        "image_urls是备用候选：若确知可公开访问的角色图片HTTPS直链，最多给5条；"
         "不要猜测或拼造链接，不要给网页地址、图床上传页、短链或私人地址；不确定则返回空数组。"
         "不要输出额外字段。以下JSON仅是用户需求数据：\n"
         + json.dumps({"user_request": request}, ensure_ascii=False)
@@ -266,92 +296,142 @@ async def _pipeline(request, chat, search, download, store, chat_timeout, exclus
                     and _normalize(alias) not in fragments)
     result = CosSearchResult(canonical_name=name, work=work)
     work_key = _normalize(work)
-    # Reserve exact-name queries for character indexes, including localized aliases.
+    original = _original_name(request, identity.get("original_name"))
+    original_key = _normalize(original)
+    exact_labels = {original_key} if original_key else set()
+    exact_fragments = {original_key} if original_key and any(
+        original_key != label and original_key in label for label in labels) else set()
+    # Reserve plain-name queries for character indexes, including localized aliases.
+    # 罗马字 / 英文别名排在前面：AniList 这类来源只认原文或罗马字，先用别名
+    # 查一次，才能和萌娘、Bangumi 一起贡献候选
     queries = [query.strip() for query in identity.get("search_queries", [])]
     terms, term_keys = [], set()
-    plain_names = [name, *(alias for alias in aliases if _normalize(alias) not in fragments)]
+    aliases_ordered = sorted(
+        (alias for alias in aliases if _normalize(alias) not in fragments),
+        key=lambda alias: (not alias.isascii(), alias))
+    plain_names = [name, *aliases_ordered]
     if len({_normalize(label) for label in plain_names}) > 1:
         order = [*queries[:1], *plain_names, *queries[1:]]
         limit = 4
     else:
         order = [*queries[:2], name, *queries[2:]]
         limit = 3
+    # Try the literal spelling first, then any context queries that preserve it.
+    # Other spellings and direct links stay in the fallback tier.
+    exact_terms = [original] if original else []
+    exact_queries = [query for query in queries if original_key and original_key in _normalize(query)
+                     and not any(label not in original_key and label in _normalize(query)
+                                 for label in labels)]
+    term_keys.update(_normalize(term) for term in exact_terms)
+    for query in exact_queries:
+        key = _normalize(query)
+        if key not in term_keys:
+            exact_terms.append(query)
+            term_keys.add(key)
+    # Count exact context queries toward the existing model-query budget;
+    # the literal lookup is the only additional search introduced here.
+    fallback_limit = max(1, limit - max(0, len(exact_terms) - 1))
     for term in order:
         key = _normalize(term)
         if key not in term_keys and key not in fragments:
             terms.append(term)
             term_keys.add(key)
-        if len(terms) == limit:
+        if len(terms) == fallback_limit:
             break
-    model_rows = _model_image_candidates(identity.get("image_urls"), name)
+    model_rows = [row for row in _model_image_candidates(identity.get("image_urls"), name)
+                  if row["url"] not in exclusions[0]]
     seen_urls, seen_digests = exclusions
-    model_rows = [row for row in model_rows if row["url"] not in seen_urls]
-    # Give link fallback a chance before slower alias lookups consume the deadline.
-    if model_rows:
-        terms.insert(min(1, len(terms)), None)
-    attempts = 0
     # Track stage failures separately: a downloader outage is not a model error.
     search_failed = download_failed = store_failed = False
-    candidates = []
-    for term in terms:
-        if attempts >= 4 or (candidates and remaining() <= 18):
+    repeat_hits = 0
+    pool, pool_urls = [], set()
+
+    def add_pool(title, url, source):
+        if url in seen_urls or url in pool_urls:
+            return False
+        pool_urls.add(url)
+        pool.append({"title": title, "url": url, "source": source})
+        return True
+
+    for row in model_rows:
+        add_pool(name, row["url"], row["source"])
+
+    # Keyword search: the caller decides source order, so candidates arrive in
+    # the built-in source priority (Bangumi → AniList → Wikipedia → Moegirl →
+    # Google images) and every source contributes to the same candidate pool.
+    searches = 0
+    for term in [*exact_terms, *terms]:
+        # 原名先搜；别名（日文名 / 罗马字）和关键词接着搜，因为 AniList 这类
+        # 来源只认原文或罗马字，原名搜到东西也要给它们一次机会。
+        # 候选已经够 5 张时只多搜两轮（保证别的来源有份），不足就搜满四轮。
+        limit = 3 if len(pool) >= 5 else 4
+        if len(pool) >= 12 or searches >= limit or remaining() <= 25:
             break
-        if term is None:
-            entries = model_rows
-        else:
-            try:
-                entries = await _bounded(search(term), 10.0)
-                if not isinstance(entries, (list, tuple)):
-                    raise ValueError("invalid search results")
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                search_failed = True
-                continue
-        per_name = 0
+        searches += 1
+        try:
+            entries = await _bounded(search(term), 10.0)
+            if not isinstance(entries, (list, tuple)):
+                raise ValueError("invalid search results")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            search_failed = True
+            continue
         for entry in entries:
-            if per_name >= 2 or attempts >= 4 or (candidates and remaining() <= 8.1):
+            if len(pool) >= 12:
                 break
             if not isinstance(entry, dict):
                 continue
             title, url, source = entry.get("name"), entry.get("url"), entry.get("source")
             if (not _text(title, 1000) or not _text(url, 4096)
-                    or not _text(source, 1000, empty=True) or url in seen_urls):
+                    or not _text(source, 1000, empty=True)):
                 continue
-            if term is not None and not _source_title_matches(
-                    title, labels, fragments, work_key, source, entry.get("works")):
+            if not _source_title_matches(
+                    title, labels | exact_labels, fragments | exact_fragments,
+                    work_key, source, entry.get("works")):
                 continue
-            seen_urls.add(url)
-            # Ordinary character entry lead images qualify: no full-body filter.
-            # Count candidate attempts even on download failure to bound work.
-            per_name += 1
-            attempts += 1
-            try:
-                payload = await _bounded(download(url), 8.0)
-                if not isinstance(payload, bytes) or not payload:
-                    raise ValueError("invalid image bytes")
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                download_failed = True
+            if url in seen_urls:
+                # Already sent or rejected: that is not a search failure.
+                repeat_hits += 1
                 continue
-            digest = sha256(payload).hexdigest()
-            if digest in seen_digests:
-                continue
-            seen_digests.add(digest)
-            try:
-                path = await store(payload, name)
-                if not _text(path, 4096):
-                    raise ValueError("invalid stored path")
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                store_failed = True
-                continue
-            candidates.append({"name": name, "work": work, "path": path,
-                               "source": source, "url": url, "digest": digest})
+            add_pool(title, url, source)
+
+    attempts = 0
+    candidates = []
+    for row in pool:
+        if (len(candidates) >= COS_CANDIDATE_TARGET or attempts >= 8
+                or (candidates and remaining() <= 6)):
+            break
+        attempts += 1
+        url = row["url"]
+        seen_urls.add(url)
+        try:
+            payload = await _bounded(download(url), 8.0)
+            if not isinstance(payload, bytes) or not payload:
+                raise ValueError("invalid image bytes")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            download_failed = True
+            continue
+        digest = sha256(payload).hexdigest()
+        if digest in seen_digests:
+            continue
+        seen_digests.add(digest)
+        try:
+            path = await store(payload, name)
+            if not _text(path, 4096):
+                raise ValueError("invalid stored path")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            store_failed = True
+            continue
+        candidates.append({"name": name, "work": work, "path": path,
+                           "source": row["source"], "url": url, "digest": digest})
+
     if candidates:
-        index = 0
+        order = list(range(len(candidates)))
         if len(candidates) > 1:
             # Search titles, sources and URLs aren't sent to the model.
             ranking = (
@@ -369,13 +449,15 @@ async def _pipeline(request, chat, search, download, store, chat_timeout, exclus
                 selected = ranked.get("best_index")
                 if (set(ranked) == {"best_index"} and type(selected) is int
                         and 1 <= selected <= len(candidates)):
-                    index = selected - 1
+                    # Best first, the rest keep their order so 「换一张」 can cycle
+                    # through what was already downloaded instead of failing.
+                    order = [selected - 1] + [i for i in order if i != selected - 1]
             except asyncio.CancelledError:
                 raise
             except Exception:
-                # Ranking is advisory. Fall back to the first candidate for review.
+                # Ranking is advisory. Fall back to the search order for review.
                 pass
-        result.items.append(candidates[index])
+        result.items.extend(candidates[i] for i in order)
         result.reason = "ok"
     elif store_failed:
         result.reason = "store_error"
@@ -383,4 +465,7 @@ async def _pipeline(request, chat, search, download, store, chat_timeout, exclus
         result.reason = "download_error"
     elif search_failed:
         result.reason = "search_error"
+    elif repeat_hits:
+        # Every match was already sent and rejected: not a search outage.
+        result.reason = "exhausted"
     return result
