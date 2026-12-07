@@ -797,6 +797,8 @@ INTERACT_ACTIONS = INTERACT_TRIGGERS  # 兼容旧常量名
 INTERACT_PAT = re.compile(r"(摸摸|捏捏|戳戳|揉揉|拍拍)(?:\s*(?:一下|下))?")
 # 管理员（主人）可以省掉名字：「admin摸摸」「admin捏捏2」指定第 2 条
 INTERACT_ADMIN_PAT = INTERACT_PAT
+# 「随机衣服互动」：句子里的「互动」或任意互动动作词都算选择了互动模式
+INTERACT_WORD_PAT = re.compile(r"(互动|摸摸|捏捏|戳戳|揉揉|拍拍)")
 # 触发词在互动库里没有对应条目时，她害羞不接单（随机回一句，不出现图片流程）
 INTERACT_SHY_FALLBACK = ["有点害羞", "过一会嘛", "现在先不要嘛", "等会儿再给你"]
 # 每条互动提示词的开头格式（AI 草稿和素材校验共用这一句）

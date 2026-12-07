@@ -1963,6 +1963,31 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         except Exception:
             return ""
 
+    # 角色图转述里最容易混进来的脸部 / 身材描写；这些词一旦进到生图提示词，
+    # 模型就会照着改脸，所以服装描述只保留衣服和配饰
+    @classmethod
+    def _clean_costume_text(cls, text: str, include_hair: bool = True) -> str:
+        """删掉角色图转述里混进来的脸部 / 身材 / 发型描写，只留服装和配饰。"""
+        if not text:
+            return ""
+        face = re.compile(
+            r"(脸|面庞|面容|五官|眼睛|双眼|眼眸|瞳孔|眼神|瞳|眉|鼻|嘴唇|唇|牙齿|"
+            r"微笑|笑容|表情|神情|妆容|化妆|口红|腮红|眼影|肤色|皮肤|肌肤|"
+            r"颜值|容貌|长相|可爱|气质)")
+        hair = re.compile(
+            r"(头发|发色|发型|长发|短发|马尾|辫子|刘海|卷发|直发|呆毛|发梢|发丝)")
+        kept = []
+        for part in re.split(r"[，,；;。\n]+", str(text)):
+            part = part.strip()
+            if not part:
+                continue
+            if face.search(part):
+                continue
+            if not include_hair and hair.search(part):
+                continue
+            kept.append(part)
+        return "，".join(kept)[:300]
+
     async def _describe_character_costume(self, path: str, cos_name: str,
                                           include_hair: bool = False) -> str:
         """用支持视觉的模型描述角色身上的服装（不要发色发型），双图失败时兜底用。
@@ -1987,23 +2012,31 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         try:
             if include_hair:
                 prompt = (
-                    f"这张图是动漫角色「{cos_name}」。先描述她身上的服装和配饰："
-                    "款式、颜色、材质、长短袖、裙子还是裤子、鞋袜、头饰，从领口到脚；"
-                    "最后补一句她的发色、发型和头发长度（用于复刻）。"
-                    "不要描述脸和背景。用 40~150 字中文回答。"
+                    f"这是角色「{cos_name}」的服装参考图。只写她穿的服装、配饰、鞋袜和头饰："
+                    "款式、颜色、材质、长短袖、裙子还是裤子、鞋袜，从领口到脚；"
+                    "最后单独补一句发色、发型和头发长度。"
+                    "绝对不要写脸、五官、眼睛、眼神、表情、妆容、肤色、身材、姿势和背景，"
+                    "也不要用「她」「少女」这类人物描写，直接写衣服和头发。"
+                    "用 40~150 字中文回答。"
                 )
             else:
                 prompt = (
-                    f"这张图是动漫角色「{cos_name}」。只描述她身上的服装和配饰："
-                    "款式、颜色、材质、长短袖、裙子还是裤子、鞋袜、头饰，从领口到脚。"
-                    "不要描述发色、发型、脸和背景。用 30~120 字中文回答。"
+                    f"这是角色「{cos_name}」的服装参考图。只写她穿的服装、配饰、鞋袜和头饰："
+                    "款式、颜色、材质、长短袖、裙子还是裤子、鞋袜，从领口到脚。"
+                    "绝对不要写脸、五官、眼睛、眼神、表情、妆容、肤色、身材、姿势、背景，"
+                    "也不要写发色、发型和头发。"
+                    "不要用「她」「少女」这类人物描写，直接写衣服。用 30~120 字中文回答。"
                 )
             resp = await asyncio.wait_for(
                 provider.text_chat(prompt=prompt, image_urls=[path]),
                 timeout=45,
             )
             text = (getattr(resp, "completion_text", "") or "").strip()
-            return text[:300]
+            cleaned = self._clean_costume_text(text, include_hair)
+            if cleaned != text:
+                logger.info(f"[selfie] 角色服装转述已剔除脸部/发型描写："
+                            f"{len(text) - len(cleaned)} 字")
+            return cleaned
         except Exception as e:
             logger.warning(f"[selfie] 描述角色服装失败: {e!r}")
             return ""
@@ -2417,6 +2450,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         desc = await self._describe_character_costume(
             char_path, cos_name, include_hair=self._cos_hair_from_character()
         ) or look.get("full") or ""
+        desc = self._clean_costume_text(desc, self._cos_hair_from_character())
         look2 = dict(look)
         look2["full"] = desc
         prompt2 = self._cosplay_prompt(
@@ -2851,6 +2885,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
                     char_path, cos_name, include_hair=self._cos_hair_from_character())
                 or look.get("full") or ""
             )
+            desc = self._clean_costume_text(desc, self._cos_hair_from_character())
             prompt_look = dict(look)
             prompt_look["full"] = desc
         prompt = self._closeup_prompt(
@@ -2876,6 +2911,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
                         include_hair=self._cos_hair_from_character())
                     or look.get("full") or ""
                 )
+                desc = self._clean_costume_text(desc, self._cos_hair_from_character())
                 look2 = dict(look)
                 look2["full"] = desc
                 prompt2 = self._closeup_prompt(
@@ -5080,9 +5116,11 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
                     return
                 text = rest_text or text
 
-            # 0.35) 随机衣服特写：衣柜随机 + 特写随机（仅限可换装时段）
-            if self._is_random_costume_closeup(text):
-                if await self._handle_random_costume_closeup(event, text, sender, is_admin):
+            # 0.35) 随机衣服自拍 / 特写 / 互动：衣柜随机 + 对应提示词随机（仅限可换装时段）
+            random_costume_mode = self._random_costume_mode(text)
+            if random_costume_mode:
+                if await self._handle_random_costume_request(
+                        event, text, sender, is_admin, random_costume_mode):
                     event.stop_event()
                 return
 
@@ -5202,33 +5240,59 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         except Exception as e:
             logger.warning(f"[selfie] 处理自拍请求失败: {e}")
 
+    RANDOM_COSTUME_LABELS = {
+        "selfie": "随机衣服自拍",
+        "closeup": "随机衣服特写",
+        "interact": "随机衣服互动",
+    }
+
     @staticmethod
-    def _is_random_costume_closeup(text: str) -> bool:
-        """「随机衣服特写 / 随便穿一套来个特写」这类指令。"""
-        if not text or not CLOSEUP_PAT.search(text):
-            return False
-        return bool(RANDOM_WORD_PAT.search(text) and COSTUME_WORD_PAT.search(text))
+    def _random_costume_mode(text: str) -> str:
+        """「随机衣服自拍 / 随机衣服特写 / 随机衣服互动」分别返回 selfie / closeup / interact。
 
-    async def _handle_random_costume_closeup(self, event: AstrMessageEvent, text: str,
-                                            sender: str, is_admin: bool) -> bool:
-        """随机衣服特写：探测衣柜条目数 -> roll 衣服 -> roll 特写 -> 出图。
+        必须同时带「随机 / 随便 / 抽」和「衣服 / 衣柜 / 换装」，再由「特写 / 互动 / 自拍」
+        决定拍哪一种（同时出现时「特写」优先，和以前一样）；只写「随机换装 女仆」这种没有
+        拍摄方式的点单不算，免得把正常的换装自拍点单抢走。
+        """
+        if not text:
+            return ""
+        if not (RANDOM_WORD_PAT.search(text) and COSTUME_WORD_PAT.search(text)):
+            return ""
+        if CLOSEUP_PAT.search(text):
+            return "closeup"
+        if INTERACT_WORD_PAT.search(text):
+            return "interact"
+        if SELFIE_PAT.search(text):
+            return "selfie"
+        return ""
 
+    async def _handle_random_costume_request(self, event: AstrMessageEvent, text: str,
+                                             sender: str, is_admin: bool,
+                                             mode: str) -> bool:
+        """随机衣服：探测衣柜条目数 -> roll 一套衣服 -> roll 对应提示词 -> 出图。
+
+        mode 决定拍哪一种：selfie 普通自拍 / closeup 特写 / interact 随机互动。
         返回 True 表示这条消息已经被她接下。
         """
-        if not bool(self._cfg("closeup_enabled", True)):
+        mode = mode if mode in self.RANDOM_COSTUME_LABELS else "closeup"
+        label = self.RANDOM_COSTUME_LABELS[mode]
+        if mode == "closeup" and not bool(self._cfg("closeup_enabled", True)):
             return False
+        if mode == "interact" and not bool(self._cfg("interact_enabled", True)):
+            await event.send(MessageChain([Plain("互动我先关掉啦，先拍张普通自拍？")]))
+            return True
         admin_mode = bool(is_admin and ADMIN_MODE_PAT.search(text))
         if not (admin_mode or self._can_trigger(event, text)):
             return False
         slot = self._time_slot(int(self.clock.strftime("%H")))
-        # 仅限能换衣的地点（家里/住宿）；管理员可以「admin随机衣服特写」任意时间测试
+        # 仅限能换衣的地点（家里/住宿）；管理员可以「admin随机衣服自拍」任意时间测试
         refuse = "" if admin_mode else self._costume_refusal(slot, await self._get_scene())
         if refuse:
             await event.send(MessageChain([Plain(refuse)]))
-            logger.info(f"[selfie] 拒绝「随机衣服特写」（时段={slot}）")
+            logger.info(f"[selfie] 拒绝「{label}」（时段={slot}）")
             return True
         if admin_mode:
-            logger.info(f"[selfie] 管理员模式（随机衣服特写）：忽略时段限制，时段={slot}")
+            logger.info(f"[selfie] 管理员模式（{label}）：忽略时段限制，时段={slot}")
         if self._generating:
             await event.send(MessageChain([Plain("等我拍完这张嘛～")]))
             return True
@@ -5243,7 +5307,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         total = len(outfits)
         if total <= 0:
             await event.send(MessageChain([Plain("衣柜里现在一件衣服都没有……")]))
-            logger.warning("[selfie] 随机衣服特写：衣柜为空")
+            logger.warning(f"[selfie] {label}：衣柜为空")
             return True
 
         # 2) 按条目数 roll 一套衣服
@@ -5256,19 +5320,63 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         # 3) 先确定本次画风，玩偶随机池不混入固定真人的线稿
         style_override = self._detect_style_request(text)
         eff_style = style_override or self._user_style(sender)
-        cue = (self._pick_closeup_prompt(pm=False) if self._style(eff_style) != STYLE_DOLL
-               else self._pick_closeup_prompt(pm=False, allow_sketch=False))
-        if not cue or cue.get("error"):
-            await event.send(MessageChain([Plain("特写池好像有点问题，等会儿再试？")]))
-            return True
-        cue_total = int(cue.get("total") or 0)
+        removal = self._detect_removal(text) if is_admin else {}
 
+        # 4) 按模式 roll 提示词：特写池 / 互动库（互动先随机一个动作词，再按动作 roll）
+        action = ""
+        cue = None
+        if mode == "interact":
+            action = self._random_interact_action()
+            if not action:
+                await event.send(MessageChain([Plain(INTERACT_NO_FILE_TEXT)]))
+                logger.warning(f"[selfie] {label}：互动库里没有可用的动作词")
+                return True
+            cue = self._pick_interact_prompt(action)
+            if cue.get("error"):
+                return await self._interact_cue_error(event, cue)
+        elif mode == "closeup":
+            cue = (self._pick_closeup_prompt(pm=False) if self._style(eff_style) != STYLE_DOLL
+                   else self._pick_closeup_prompt(pm=False, allow_sketch=False))
+            if not cue or cue.get("error"):
+                await event.send(MessageChain([Plain("特写池好像有点问题，等会儿再试？")]))
+                return True
+        cue_total = int((cue or {}).get("total") or 0)
+
+        # 5) 接单话：抽到哪套衣服要说出来，方便对方一眼纠错
         if self._natural_chat_enabled():
-            ack = await self._natural_ack(
-                event,
-                action_line=f"用「{name}」这套衣服拍一张近距离特写",
-                detail=f"你刚从衣柜里随手抽到「{name}」这套衣服，准备换上去拍一张特写（别报编号和条数）",
-                fallback_pool=[f"好～我抽到「{name}」这套，等我换上去拍一张"],
+            if mode == "selfie":
+                ack = await self._natural_ack(
+                    event,
+                    action_line=f"用「{name}」这套衣服拍一张自拍",
+                    detail=f"你刚从衣柜里随手抽到「{name}」这套衣服，准备换上去拍一张自拍（别报编号和条数）",
+                    fallback_pool=[f"好～我抽到「{name}」这套，等我换上去拍一张"],
+                )
+            elif mode == "interact":
+                ack = await self._natural_ack(
+                    event,
+                    action_line=f"用「{name}」这套衣服，让对方{action}你一下再拍一张",
+                    detail=(
+                        f"你刚从衣柜里随手抽到「{name}」这套衣服，准备换上去，"
+                        f"然后让对方{action}你一下（别报编号和条数）"
+                    ),
+                    fallback_pool=[f"好～我抽到「{name}」这套，等我换上去让你{action}一下"],
+                )
+            else:
+                ack = await self._natural_ack(
+                    event,
+                    action_line=f"用「{name}」这套衣服拍一张近距离特写",
+                    detail=f"你刚从衣柜里随手抽到「{name}」这套衣服，准备换上去拍一张特写（别报编号和条数）",
+                    fallback_pool=[f"好～我抽到「{name}」这套，等我换上去拍一张"],
+                )
+        elif mode == "selfie":
+            ack = (
+                f"好～衣柜里一共 {total} 套，随机到第 {pick_idx + 1} 套「{name}」，"
+                f"这就换上去拍一张自拍🤳"
+            )
+        elif mode == "interact":
+            ack = (
+                f"好～衣柜里一共 {total} 套，随机到第 {pick_idx + 1} 套「{name}」，"
+                f"再随机配第 {cue.get('id')}/{cue_total} 条互动（{action}）🤳"
             )
         else:
             ack = (
@@ -5277,14 +5385,39 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             )
         await self._send_reply(event, ack)
         logger.info(
-            f"[selfie] 随机衣服特写：衣柜 {total} 套 -> 第 {pick_idx + 1} 套「{name}」；"
-            f"特写池 {cue_total} 条 -> 第 {cue.get('id')} 条"
+            f"[selfie] {label}：衣柜 {total} 套 -> 第 {pick_idx + 1} 套「{name}」"
+            + (f"；互动动作 {action}，互动库 {cue_total} 条 -> 第 {cue.get('id')} 条"
+               if mode == "interact" else
+               f"；特写池 {cue_total} 条 -> 第 {cue.get('id')} 条" if mode == "closeup" else "")
         )
         self._generating = True
-        self._spawn_task(self._do_closeup(
-            event, is_admin, sender, eff_style, {}, costume, cue, force_costume=True,
-        ))
+        if mode == "selfie":
+            self._spawn_task(self._do_selfie(
+                event, is_admin, eff_style, removal, sender, costume, force_costume=True,
+            ))
+        elif mode == "interact":
+            self._spawn_task(self._do_closeup(
+                event, is_admin, sender, eff_style, removal, costume, cue,
+                force_costume=True, kind=action,
+            ))
+        else:
+            self._spawn_task(self._do_closeup(
+                event, is_admin, sender, eff_style, {}, costume, cue, force_costume=True,
+            ))
         return True
+
+    def _random_interact_action(self) -> str:
+        """互动库里出现过的动作词随机抽一个（尽量不连着两次同一个）。"""
+        actions = []
+        for entry in self._interact_prompts():
+            action = str(entry.get("action") or "").strip()
+            if action and action not in actions:
+                actions.append(action)
+        if not actions:
+            return ""
+        last = str(self.state.get("interact_last_action") or "")
+        fresh = [word for word in actions if word != last]
+        return self.rng.choice(fresh or actions)
 
     async def _handle_closeup_request(self, event: AstrMessageEvent, text: str,
                                       sender: str, is_admin: bool) -> bool:
