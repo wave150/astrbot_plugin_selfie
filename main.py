@@ -2784,7 +2784,8 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         self._spawn_task(self._do_cosplay(event, sender, cand))
         return True
 
-    async def _do_cosplay(self, event, sender: str, cand: dict) -> None:
+    async def _do_cosplay(self, event, sender: str, cand: dict, *,
+                          start_guess_game: bool = False) -> None:
         try:
             is_admin = sender in self._admins()
             if not is_admin and self._quota_left(sender) <= 0:
@@ -2815,6 +2816,12 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             if not is_admin:
                 self._bump_quota(sender)
             logger.info(f"[selfie] cosplay 完成: {cos_name}（source={cand.get('source')}）")
+            if start_guess_game:
+                # 照片已经发出去了，开猜角色失败也不能再报「cos 生成失败」
+                try:
+                    await self._begin_cos_guess(event, cand)
+                except Exception as guess_err:  # noqa: BLE001
+                    logger.warning(f"[selfie] 开启猜角色失败: {guess_err!r}")
         except Exception as e:
             logger.error(f"[selfie] cosplay 生成失败: {e!r}")
             try:
@@ -2826,8 +2833,231 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             self._generating = False
 
     # ------------------------------------------------------------------
-    # 特写：生成 + 发送（普通特写 / 特写 cosplay / 带换装的特写）
+    # 随机 cos 猜角色：随机热门角色直接出 cos 自拍，对方有 5 次机会猜是谁
     # ------------------------------------------------------------------
+    async def _handle_random_cos_request(self, event: AstrMessageEvent, text: str,
+                                         sender: str, is_admin: bool,
+                                         characters: list | None = None) -> bool:
+        """「随机cos」：挑一个热门角色直接出图，然后开始猜角色。"""
+        if not bool(self._cfg("cos_enabled", True)):
+            await event.send(MessageChain([Plain("cosplay 我先关掉啦，先穿点别的？")]))
+            return True
+        admin_mode = bool(is_admin and ADMIN_MODE_PAT.search(text))
+        if admin_mode:
+            text = ADMIN_MODE_PAT.sub("", text, count=1).strip(" ，,。;；")
+        if not (admin_mode or self._can_trigger(event, text)):
+            return False
+        if self._generating:
+            await event.send(MessageChain([Plain("等我拍完这张嘛～")]))
+            return True
+        if not is_admin and self._quota_left(sender) <= 0:
+            await event.send(MessageChain([
+                Plain(f"今天已经拍够{self._daily_limit()}张啦，明天再给你看～")
+            ]))
+            return True
+        if self._active_cos_guess(event):
+            await event.send(MessageChain([
+                Plain("上一轮还没猜完呢，先发角色名，或者说「揭晓答案」再看新的")
+            ]))
+            return True
+        slot = self._time_slot(int(self.clock.strftime("%H")))
+        scene = await self._get_scene()
+        refuse = "" if admin_mode else self._cos_refusal(slot, scene)
+        if refuse:
+            await event.send(MessageChain([Plain(refuse)]))
+            logger.info(f"[selfie] 拒绝随机 cos（地点={scene.get('type')}，时段={slot}）")
+            return True
+        if self._natural_chat_enabled():
+            ack = await self._natural_ack(
+                event,
+                action_line="随机挑一个热门角色 cos，换好衣服拍一张自拍",
+                detail="你在跟对方玩猜角色，先别说出角色名字",
+                fallback_pool=["我随机 cos 一个，等我找图换好～"],
+            )
+        else:
+            ack = "我随机 cos 一个，等我找图换好🤳"
+        await self._send_reply(event, ack)
+        self._generating = True
+        self._spawn_task(self._run_random_cos(event, sender, is_admin, characters))
+        logger.info(f"[selfie] 随机 cos 开始（admin={is_admin}, sender={sender}）")
+        return True
+
+    async def _run_random_cos(self, event, sender: str, is_admin: bool,
+                              characters: list | None = None) -> None:
+        """后台任务：挑角色 -> 搜参考图 -> 生成 cos 自拍 -> 开始猜角色。"""
+        try:
+            cand = await self._pick_random_cos_character(characters)
+            if not cand:
+                await event.send(MessageChain([
+                    Plain("今天没找到能用的角色图，等会儿再试？")
+                ]))
+                return
+            await self._do_cosplay(event, sender, cand, start_guess_game=True)
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"[selfie] 随机 cos 失败: {e!r}")
+            try:
+                await event.send(MessageChain([Plain("随机 cos 出错了，等会儿再试？")]))
+            except Exception:
+                pass
+        finally:
+            self._generating = False
+
+    async def _pick_random_cos_character(self, characters: list | None = None) -> dict | None:
+        """从角色池里随机抽几个去搜参考图，返回第一个搜到的。"""
+        pool = [row for row in (characters or POPULAR_COS_CHARACTERS)
+                if isinstance(row, dict) and str(row.get("name") or "").strip()]
+        if not pool:
+            return None
+        tries = min(RANDOM_COS_TRIES, len(pool))
+        for entry in random.sample(pool, k=tries):
+            name = str(entry.get("name") or "").strip()
+            work = str(entry.get("work") or "").strip()
+            query = f"{name}（{work}）" if work else name
+            try:
+                rows = await asyncio.wait_for(
+                    self._search_character_images(query), timeout=90)
+            except asyncio.TimeoutError:
+                logger.warning(f"[selfie] 随机 cos 搜「{name}」超时，换一个")
+                continue
+            except ValueError as e:
+                logger.info(f"[selfie] 随机 cos 搜「{name}」没找到: {e}")
+                continue
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[selfie] 随机 cos 搜「{name}」失败: {e!r}")
+                continue
+            if not rows:
+                continue
+            cand = dict(rows[0])
+            # 答案用角色池里的名字和作品：搜索模型偶尔会写成别名或错作品
+            cand["name"] = name
+            cand["work"] = work
+            cand["aliases"] = [str(a) for a in (entry.get("aliases") or []) if str(a).strip()]
+            logger.info(
+                f"[selfie] 随机 cos 选中「{name}」（{work}），参考图={cand.get('path')}")
+            return cand
+        return None
+
+    def _active_cos_guess(self, event) -> dict:
+        """当前会话还没结束的猜角色游戏；过期就清掉。"""
+        game = self.state.get("cos_guess")
+        if not isinstance(game, dict) or not game.get("name"):
+            return {}
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        if str(game.get("umo") or "") != umo:
+            return {}
+        try:
+            fresh = self.clock.time() - float(game.get("ts") or 0) <= COS_GUESS_TTL
+        except (TypeError, ValueError):
+            fresh = False
+        if not fresh:
+            self.state["cos_guess"] = {}
+            self._save_state()
+            return {}
+        return game
+
+    async def _begin_cos_guess(self, event, cand: dict) -> None:
+        """照片发完后开一轮猜角色，最多 5 次机会。"""
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        self.state["cos_guess"] = {
+            "umo": umo,
+            "sender": str(getattr(event, "sender_id", "") or event.get_sender_id()),
+            "name": str(cand.get("name") or ""),
+            "work": str(cand.get("work") or ""),
+            "aliases": [str(a) for a in (cand.get("aliases") or []) if str(a).strip()],
+            "path": str(cand.get("path") or ""),
+            "attempts": 0,
+            "ts": self.clock.time(),
+        }
+        self._save_state()
+        await event.send(MessageChain([Plain(
+            f"猜猜我 cos 的是谁呀，有 {COS_GUESS_LIMIT} 次机会，直接发角色名就行"
+            "（想不出来就说「揭晓答案」）")]))
+        logger.info(
+            f"[selfie] 随机 cos 猜角色开始：{cand.get('name')}（{cand.get('work')}）")
+
+    async def _handle_cos_guess(self, event, text: str, sender: str) -> bool:
+        """猜角色游戏进行中：猜对 / 猜错 / 要求揭晓。返回 True 表示已消费这条消息。"""
+        game = self._active_cos_guess(event)
+        if not game:
+            return False
+        core = str(text or "").strip()
+        if not core:
+            return False
+        if COS_REVEAL_PAT.search(core):
+            await self._reveal_cos_guess(event, game, reason="asked")
+            return True
+        # 拍照、换装、切画风这些指令照常走，不消耗猜测次数
+        if (self._selfie_match(core) or CLOSEUP_PAT.search(core)
+                or COS_KEYWORD_PAT.search(core)
+                or (RANDOM_WORD_PAT.search(core) and COSTUME_WORD_PAT.search(core))
+                or self._detect_style_request(core)
+                or self._detect_style_pref(core)[0]):
+            return False
+        if len(core) > 16:
+            return False
+        try:
+            private = bool(event.is_private_chat())
+        except Exception:  # noqa: BLE001
+            private = True
+        if not private and not self._can_trigger(event, core):
+            return False
+        if self._guess_matches(core, game.get("name"), game.get("aliases") or []):
+            await self._reveal_cos_guess(event, game, reason="correct")
+            return True
+        attempts = int(game.get("attempts") or 0) + 1
+        if attempts >= COS_GUESS_LIMIT:
+            await self._reveal_cos_guess(event, game, reason="exhausted")
+            return True
+        game["attempts"] = attempts
+        game["ts"] = self.clock.time()
+        self.state["cos_guess"] = game
+        self._save_state()
+        await event.send(MessageChain([
+            Plain(f"不是哦，还有 {COS_GUESS_LIMIT - attempts} 次机会")
+        ]))
+        logger.info(f"[selfie] 随机 cos 猜错：{core[:20]}，已猜 {attempts} 次")
+        return True
+
+    async def _reveal_cos_guess(self, event, game: dict, *, reason: str) -> None:
+        """揭晓答案：角色参考图 + 作品和角色名。"""
+        name = str(game.get("name") or "这个角色")
+        work = str(game.get("work") or "").strip()
+        path = str(game.get("path") or "")
+        self.state["cos_guess"] = {}
+        self._save_state()
+        lead = {
+            "correct": "猜对啦",
+            "exhausted": f"{COS_GUESS_LIMIT} 次都没猜对，揭晓答案",
+            "asked": "好吧，揭晓答案",
+        }.get(reason, "揭晓答案")
+        answer = f"{lead}：《{work}》的「{name}」" if work else f"{lead}：「{name}」"
+        try:
+            if path and os.path.exists(path):
+                await event.send(MessageChain([Image.fromFileSystem(path), Plain(answer)]))
+            else:
+                await event.send(MessageChain([Plain(answer)]))
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[selfie] 发送随机 cos 答案失败: {e!r}")
+            await event.send(MessageChain([Plain(answer)]))
+        logger.info(f"[selfie] 随机 cos 揭晓：{name}（{work}），reason={reason}")
+
+    @staticmethod
+    def _guess_matches(text, name, aliases) -> bool:
+        """猜的名字是否命中：忽略标点和空格，别名和简称都算。"""
+        def norm(value):
+            return "".join(ch for ch in str(value or "").casefold() if ch.isalnum())
+
+        guess = norm(text)
+        if len(guess) < 2:
+            return False
+        for label in [str(name or ""), *[str(a) for a in (aliases or [])]]:
+            target = norm(label)
+            if len(target) < 2:
+                continue
+            if guess == target or guess in target or target in guess:
+                return True
+        return False
+
     async def _generate_closeup(self, scene: dict, model: str, style: str,
                                 look: dict, cue: dict | None,
                                 cos_name: str = "", char_path: str = "",
@@ -5198,6 +5428,58 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             logger.info(f"[selfie] 学造型拿到 {len(text)} 字")
         return text
 
+    async def _send_selfie_help(self, event) -> None:
+        """「自拍指令帮助」：分几段列出所有非 admin 指令和解释。"""
+        sections = [
+            (
+                "【自拍指令帮助】\n"
+                "私聊直接说；群聊要先 @ 她，或者句子里带上她的名字，不用加 / 前缀\n\n"
+                "· 自拍：自拍一张、拍张照片、看看你、你长什么样\n"
+                "· 特写：特写、来张特写、拍个特写（镜头贴近的半身 / 局部）\n"
+                "· 特殊特写：特写pm（只有配置了 closeup_pm_ids 才和普通特写不同）\n"
+                "· 随机衣服自拍：随机衣服自拍、随便抽一套衣服拍张自拍\n"
+                "· 随机衣服特写：随机衣服特写、随便穿一套衣服来个特写\n"
+                "· 随机衣服互动：随机衣服互动、抽一套衣服戳戳\n"
+                "  随机衣服这三种只在能换装的地方可用（家里或住宿），其它地点会婉拒"
+            ),
+            (
+                "【换装与风格】\n"
+                "· 点菜换装：换女仆装再拍一张、穿婚纱自拍、来套汉服拍一张\n"
+                "  家里 / 住宿可当场换，其它地点会先婉拒、仍按当前衣服拍；没收录的衣服会现编一套\n"
+                "· 单张指定风格：用二次元风格拍一张、用写实风格拍一张、玩偶自拍、fumo自拍\n"
+                "  只影响这一张；优先级：本句点名 > 你的长期偏好 > 配置默认\n"
+                "· 长期风格偏好：偏好改成写实风格、画风换成二次元、以后都用写实、我喜欢fumo\n"
+                "  有明确切换意图才按 QQ 号保存，只单说「写实风格」不会改长期偏好"
+            ),
+            (
+                "【cosplay】\n"
+                "· 指定角色：cos 初音未来 自拍一张、cosplay 雷姆 来张特写\n"
+                "  先搜角色图发给你确认；回「是」「换一张」「不是，她应该是……」；\n"
+                "  也能引用某张候选图回「是」，就用被引用的那张生图\n"
+                "· 随机 cos：随机cos\n"
+                "  随机挑一个热门角色直接出片，你有 5 次机会猜角色名；\n"
+                "  猜对、5 次用完或说「揭晓答案」都会发角色参考图、作品和名字\n"
+                "· 随机东方 cos：随机东方cos、东方随机cos\n"
+                "  只从 50 个东方角色里抽，玩法同上"
+            ),
+            (
+                "【互动与其他】\n"
+                "· 互动：摸摸、捏捏、戳戳、揉揉、拍拍（interaction.txt 里要有对应动作词才出图）\n"
+                "· 学衣服：学习这件衣服 / 学会这套穿搭 + 发一张参考图\n"
+                "  写进衣柜并试拍一张，回「是」保留、回「不是」删掉\n"
+                "· 学造型：学习这个造型 / 记一下这个姿势 + 发一张参考图\n"
+                "  写进特写库，试拍和确认规则同上\n"
+                "· 取消学习：算了、不用了、取消、先不学了\n"
+                "· 想指定地点 / 背景：去海边拍一张（她会先婉拒，按当时所在地拍）\n"
+                "· 问她在干嘛 / 在哪 / 天气 / 今天做了什么时，会现查真实状态再回答\n"
+                f"· 普通用户每天最多拍 {self._daily_limit()} 张，生成中会回「等我拍完这张嘛～」"
+            ),
+        ]
+        for index, text in enumerate(sections):
+            if index:
+                await asyncio.sleep(0.3)
+            await event.send(MessageChain([Plain(text)]))
+
     @filter.event_message_type(filter.EventMessageType.ALL, priority=sys.maxsize - 5)
     async def on_selfie_request(self, event: AstrMessageEvent):
         lock = getattr(self, "_request_admission_lock", None)
@@ -5240,6 +5522,14 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
                     event.stop_event()
                     return
 
+            # 0) 自拍指令帮助：列出所有非 admin 指令（管理员也只看这一份）
+            if SELFIE_HELP_PAT.search(text):
+                if not (is_admin or self._can_trigger(event, text)):
+                    return
+                await self._send_selfie_help(event)
+                event.stop_event()
+                return
+
             if is_admin and ("发空间" in text or "空间说说" in text) and (
                 "自拍" in text or "照片" in text or "说说" in text
             ):
@@ -5248,9 +5538,28 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
                 event.stop_event()
                 return
 
+            # 0) 随机 cos 猜角色：先认猜对 / 猜错 / 「揭晓答案」
+            if await self._handle_cos_guess(event, text, sender):
+                event.stop_event()
+                return
+
             # 0) cosplay 的「是不是这个角色」确认回复，先拦下来
             if await self._handle_cos_confirmation(event, text):
                 event.stop_event()
+                return
+
+            # 0.04) 随机东方 cos：只从东方角色池抽
+            if RANDOM_TOUHOU_COS_PAT.search(text) and COS_KEYWORD_PAT.search(text):
+                if await self._handle_random_cos_request(
+                        event, text, sender, is_admin, TOUHOU_COS_CHARACTERS):
+                    event.stop_event()
+                return
+
+            # 0.05) 随机 cos：随机热门角色直接出片，出完开始猜角色
+            if RANDOM_COS_PAT.search(text):
+                if await self._handle_random_cos_request(
+                        event, text, sender, is_admin, POPULAR_COS_CHARACTERS):
+                    event.stop_event()
                 return
 
             # 0) 风格偏好设置：「自拍风格改为二次元 / 以后都用写实」

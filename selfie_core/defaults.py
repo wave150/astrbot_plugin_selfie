@@ -478,6 +478,129 @@ COS_STOPWORDS = (
 )
 # cos 触发：同时出现「cos」和自拍请求才算 cosplay
 COS_KEYWORD_PAT = re.compile(r"cos", re.I)
+# 「随机 cos」小游戏：随机挑一个热门角色直接出 cos 自拍，对方有 5 次机会猜是谁
+RANDOM_COS_PAT = re.compile(r"(?i)(?:随机|随便|任意|random)\s*(?:cos|cosplay)")
+COS_GUESS_LIMIT = 5
+COS_GUESS_TTL = 1800
+# 搜索一个角色图可能失败（图源抽风 / 角色名没收录），最多再换几个角色试
+RANDOM_COS_TRIES = 3
+COS_REVEAL_PAT = re.compile(
+    r"(揭晓|公布|答案是什么|直接说答案|告诉我答案|说答案|不猜了)")
+# 「自拍指令帮助」：列出所有非 admin 指令及解释
+SELFIE_HELP_PAT = re.compile(
+    r"(自拍指令帮助|拍照指令帮助|自拍帮助|指令帮助|功能帮助|自拍指令说明)")
+# 热门二次元角色池：随机 cos 只从这里抽，名字用于搜索和答案，aliases 用于猜中判定。
+# 只收「光看衣服 / 发型就能认出是谁」的角色：普通 JK 校服、普通西装、普通女仆装、
+# 日常便服这类（御坂美琴、中野姐妹、辉夜、加藤惠、玛奇玛、帕瓦等）一律不收，
+# 否则照片里只有一套校服或一身便服，根本猜不出是谁。
+POPULAR_COS_CHARACTERS = [
+    {"name": "初音未来", "work": "VOCALOID", "aliases": ["miku", "初音"]},
+    {"name": "雷姆", "work": "Re:从零开始的异世界生活", "aliases": ["蕾姆", "rem"]},
+    {"name": "拉姆", "work": "Re:从零开始的异世界生活", "aliases": ["ram"]},
+    {"name": "爱蜜莉雅", "work": "Re:从零开始的异世界生活", "aliases": ["艾米莉娅", "emilia"]},
+    {"name": "明日香", "work": "新世纪福音战士", "aliases": ["asuka", "惣流明日香"]},
+    {"name": "绫波丽", "work": "新世纪福音战士", "aliases": ["绫波零", "rei"]},
+    {"name": "亚丝娜", "work": "刀剑神域", "aliases": ["结城明日奈", "asuna"]},
+    {"name": "御坂美琴", "work": "魔法禁书目录", "aliases": ["炮姐", "misaka"]},
+    {"name": "白井黑子", "work": "魔法禁书目录", "aliases": ["黑子", "kuroko"]},
+    {"name": "时崎狂三", "work": "约会大作战", "aliases": ["狂三", "kurumi"]},
+    {"name": "夜刀神十香", "work": "约会大作战", "aliases": ["十香", "tohka"]},
+    {"name": "四糸乃", "work": "约会大作战", "aliases": ["yoshino"]},
+    {"name": "阿尔托莉雅·潘德拉贡", "work": "Fate/stay night",
+     "aliases": ["saber", "阿尔托莉雅", "呆毛王"]},
+    {"name": "伊莉雅斯菲尔·冯·爱因兹贝伦", "work": "Fate/stay night",
+     "aliases": ["伊莉雅", "illya"]},
+    {"name": "玛修·基列莱特", "work": "Fate/Grand Order", "aliases": ["玛修", "mash"]},
+    {"name": "尼禄·克劳狄乌斯", "work": "Fate/EXTRA", "aliases": ["尼禄", "nero"]},
+    {"name": "博丽灵梦", "work": "东方Project", "aliases": ["灵梦", "reimu"]},
+    {"name": "雾雨魔理沙", "work": "东方Project", "aliases": ["魔理沙", "marisa"]},
+    {"name": "十六夜咲夜", "work": "东方Project", "aliases": ["咲夜", "sakuya"]},
+    {"name": "芙兰朵露·斯卡蕾特", "work": "东方Project", "aliases": ["芙兰", "flandre"]},
+    {"name": "琪露诺", "work": "东方Project", "aliases": ["cirno"]},
+    {"name": "鹿目圆", "work": "魔法少女小圆", "aliases": ["小圆", "madoka"]},
+    {"name": "晓美焰", "work": "魔法少女小圆", "aliases": ["焰", "homura"]},
+    {"name": "巴麻美", "work": "魔法少女小圆", "aliases": ["麻美", "mami"]},
+    {"name": "佐仓杏子", "work": "魔法少女小圆", "aliases": ["杏子", "kyoko"]},
+    {"name": "后藤一里", "work": "孤独摇滚", "aliases": ["波奇", "波奇酱", "bocchi"]},
+    {"name": "芙莉莲", "work": "葬送的芙莉莲", "aliases": ["frieren"]},
+    {"name": "菲伦", "work": "葬送的芙莉莲", "aliases": ["fern"]},
+    {"name": "约尔·福杰", "work": "间谍过家家", "aliases": ["约尔", "yor"]},
+    {"name": "零二", "work": "Darling in the Franxx", "aliases": ["02", "zero two"]},
+    {"name": "2B", "work": "NieR:Automata", "aliases": ["2b", "寄叶二号B型"]},
+    {"name": "雷电将军", "work": "原神", "aliases": ["雷神", "raiden shogun"]},
+    {"name": "八重神子", "work": "原神", "aliases": ["神子", "yae miko"]},
+    {"name": "胡桃", "work": "原神", "aliases": ["hutao"]},
+    {"name": "甘雨", "work": "原神", "aliases": ["ganyu"]},
+    {"name": "可莉", "work": "原神", "aliases": ["klee"]},
+    {"name": "刻晴", "work": "原神", "aliases": ["keqing"]},
+    {"name": "神里绫华", "work": "原神", "aliases": ["绫华", "ayaka"]},
+    {"name": "绊爱", "work": "VTuber", "aliases": ["kizuna ai", "爱酱"]},
+    {"name": "噶呜·古拉", "work": "hololive", "aliases": ["gura", "古拉"]},
+    {"name": "星街彗星", "work": "hololive", "aliases": ["suisei"]},
+    {"name": "夏娜", "work": "灼眼的夏娜", "aliases": ["shana"]},
+    {"name": "薇尔莉特·伊芙加登", "work": "紫罗兰永恒花园",
+     "aliases": ["薇尔莉特", "violet"]},
+    {"name": "猫猫", "work": "药屋少女的呢喃", "aliases": ["maomao"]},
+    {"name": "玛奇玛", "work": "电锯人", "aliases": ["makima"]},
+    {"name": "帕瓦", "work": "电锯人", "aliases": ["power"]},
+]
+# 「随机东方cos」：只从东方热门角色里抽，衣服、帽子、颜色都更有辨识度
+RANDOM_TOUHOU_COS_PAT = re.compile(
+    r"(?i)(?:随机|随便|任意|random)\s*(?:东方|touhou)"
+    r"|(?:东方|touhou)\s*(?:随机|随便|任意|random)")
+TOUHOU_COS_CHARACTERS = [
+    {"name": "博丽灵梦", "work": "东方Project", "aliases": ["灵梦", "reimu"]},
+    {"name": "雾雨魔理沙", "work": "东方Project", "aliases": ["魔理沙", "marisa"]},
+    {"name": "十六夜咲夜", "work": "东方Project", "aliases": ["咲夜", "sakuya"]},
+    {"name": "芙兰朵露·斯卡蕾特", "work": "东方Project", "aliases": ["芙兰", "flandre"]},
+    {"name": "蕾米莉亚·斯卡蕾特", "work": "东方Project", "aliases": ["蕾米莉亚", "remilia"]},
+    {"name": "琪露诺", "work": "东方Project", "aliases": ["cirno"]},
+    {"name": "魂魄妖梦", "work": "东方Project", "aliases": ["妖梦", "youmu"]},
+    {"name": "西行寺幽幽子", "work": "东方Project", "aliases": ["幽幽子", "yuyuko"]},
+    {"name": "八云紫", "work": "东方Project", "aliases": ["八云紫", "yukari"]},
+    {"name": "爱丽丝·玛格特罗伊德", "work": "东方Project", "aliases": ["爱丽丝", "alice"]},
+    {"name": "帕秋莉·诺蕾姬", "work": "东方Project", "aliases": ["帕秋莉", "patchouli"]},
+    {"name": "东风谷早苗", "work": "东方Project", "aliases": ["早苗", "sanae"]},
+    {"name": "射命丸文", "work": "东方Project", "aliases": ["射命丸文", "aya"]},
+    {"name": "古明地恋", "work": "东方Project", "aliases": ["恋", "koishi"]},
+    {"name": "古明地觉", "work": "东方Project", "aliases": ["觉", "satori"]},
+    {"name": "藤原妹红", "work": "东方Project", "aliases": ["妹红", "mokou"]},
+    {"name": "蓬莱山辉夜", "work": "东方Project", "aliases": ["辉夜", "kaguya"]},
+    {"name": "铃仙·优昙华院·因幡", "work": "东方Project", "aliases": ["铃仙", "reisen"]},
+    {"name": "比那名居天子", "work": "东方Project", "aliases": ["天子", "tenshi"]},
+    {"name": "八云蓝", "work": "东方Project", "aliases": ["八云蓝", "ran"]},
+    {"name": "红美铃", "work": "东方Project", "aliases": ["美铃", "meirin"]},
+    {"name": "四季映姬·亚玛萨那度", "work": "东方Project",
+     "aliases": ["四季映姬", "shiki"]},
+    {"name": "小野塚小町", "work": "东方Project", "aliases": ["小町", "komachi"]},
+    {"name": "风见幽香", "work": "东方Project", "aliases": ["幽香", "yuuka"]},
+    {"name": "八坂神奈子", "work": "东方Project", "aliases": ["神奈子", "kanako"]},
+    {"name": "洩矢诹访子", "work": "东方Project", "aliases": ["诹访子", "suwako"]},
+    {"name": "星熊勇仪", "work": "东方Project", "aliases": ["勇仪", "yuugi"]},
+    {"name": "伊吹萃香", "work": "东方Project", "aliases": ["萃香", "suika"]},
+    {"name": "火焰猫燐", "work": "东方Project", "aliases": ["阿燐", "orin"]},
+    {"name": "灵乌路空", "work": "东方Project", "aliases": ["阿空", "utsuho"]},
+    {"name": "圣白莲", "work": "东方Project", "aliases": ["白莲", "byakuren"]},
+    {"name": "丰聪耳神子", "work": "东方Project", "aliases": ["神子", "miko"]},
+    {"name": "秦心", "work": "东方Project", "aliases": ["kokoro"]},
+    {"name": "鬼人正邪", "work": "东方Project", "aliases": ["正邪", "seija"]},
+    {"name": "少名针妙丸", "work": "东方Project", "aliases": ["针妙丸", "sukuna"]},
+    {"name": "纯狐", "work": "东方Project", "aliases": ["junko"]},
+    {"name": "摩多罗隐岐奈", "work": "东方Project", "aliases": ["隐岐奈", "okina"]},
+    {"name": "上白泽慧音", "work": "东方Project", "aliases": ["慧音", "keine"]},
+    {"name": "因幡帝", "work": "东方Project", "aliases": ["tewi"]},
+    {"name": "八意永琳", "work": "东方Project", "aliases": ["永琳", "eirin"]},
+    {"name": "河城荷取", "work": "东方Project", "aliases": ["荷取", "nitori"]},
+    {"name": "犬走椛", "work": "东方Project", "aliases": ["momiji"]},
+    {"name": "米斯蒂娅·萝蕾拉", "work": "东方Project", "aliases": ["米斯蒂娅", "mystia"]},
+    {"name": "露米娅", "work": "东方Project", "aliases": ["rumia"]},
+    {"name": "大妖精", "work": "东方Project", "aliases": ["daiyousei"]},
+    {"name": "水桥帕露西", "work": "东方Project", "aliases": ["帕露西", "parsee"]},
+    {"name": "莉格露·奈特巴格", "work": "东方Project", "aliases": ["莉格露", "wriggle"]},
+    {"name": "蕾蒂·霍瓦特洛克", "work": "东方Project", "aliases": ["蕾蒂", "letty"]},
+    {"name": "哆来咪·苏伊特", "work": "东方Project", "aliases": ["哆来咪", "doremy"]},
+    {"name": "克劳恩皮丝", "work": "东方Project", "aliases": ["皮丝", "clownpiece"]},
+]
 # 「自拍风格改为二次元 / 以后都用写实 / 我喜欢fumo」这类长期风格偏好。
 # 最长别名优先，且只捕获别名本身，不能把后续「自拍」等请求一起吃掉。
 _STYLE_PREF_ALIAS_RE = "|".join(
