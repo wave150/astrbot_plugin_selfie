@@ -422,7 +422,8 @@ def ack_prompts(*, persona, user_text, scene_line="", action_line="",
 
 
 def caption_prompts(*, persona, kind, scene_line="", doing_line="", look_line="",
-                    cos_name="", user_text="", history=()):
+                    cos_name="", user_text="", history=(), time_line="",
+                    weather_line=""):
     """Prompts for the sentence sent right after the picture itself."""
     system = (
         f"{persona}\n"
@@ -435,6 +436,10 @@ def caption_prompts(*, persona, kind, scene_line="", doing_line="", look_line=""
     blocks = [f"这张照片是：{kind or '自拍'}"]
     if cos_name:
         blocks.append(f"照片里你 cos 的是「{cos_name}」")
+    if time_line:
+        blocks.append(f"现在是 {time_line}（你说时间只能按这个来，别写成大半夜、凌晨或别的时段）")
+    if weather_line:
+        blocks.append(f"外面的天气：{weather_line}")
     if scene_line:
         # 场景短句常以「在」开头，直接拼会变成「你在：在食堂」。
         place = scene_line[1:] if scene_line.startswith("在") else scene_line
@@ -454,6 +459,7 @@ def caption_prompts(*, persona, kind, scene_line="", doing_line="", look_line=""
         "整段都不要出现用「刚」交代行踪或刚做完的事的句子；"
         "1~2 句、15~50 个字、第一人称口语，别和上一句答应他的话重复；"
         "不要编造上面没给过的具体菜名、人名或物品，不确定的细节就跳过；"
+        "上面没给过的时间（大半夜、凌晨、半夜、早上）、地点和衣服也不要写；"
         "不要用括号解释，不要罗列清单，不要出现照片、图片、构图、比例、镜头语言这类词。"
     )
     return system, "\n".join(blocks)

@@ -2403,6 +2403,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             "有清晰的环境细节、真实材质和自然光影，背景轻微虚化。"
             + STYLE_QUALITY[style]
             + self._scene_hard_note(scene)
+            + (self._tongue_line() if TONGUE_PAT.search(head) else "")
             + face_remind
             + (DOLL_SELFIE_RULE if style == STYLE_DOLL else "")
         )
@@ -2808,7 +2809,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             )
             entry = self._save_selfie(
                 img, scene, look, str(getattr(event, "unified_msg_origin", "") or ""),
-                sender, caption, source="cos",
+                sender, caption, source="cos", life=scene,
             )
             self._schedule_self_note(entry)
             if not is_admin:
@@ -2900,6 +2901,11 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             neg += CLOSEUP_NEG_TOE
         if CLOSEUP_HAND_PAT.search(cue_text):
             neg += CLOSEUP_NEG_HAND
+        if TONGUE_PAT.search(cue_text):
+            # 舌头正面本来就压在中缝上，负面词再补一层；开了舌钉模式顺带锁死「只一颗、不歪」
+            neg += CLOSEUP_NEG_TONGUE
+            if bool(self._cfg("tongue_stud", False)):
+                neg += TONGUE_STUD_EXTRA_NEG
         if cos_two:
             try:
                 return await self._generate(prompt, model, style, neg, **cos_refs)
@@ -3068,7 +3074,8 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
                 return
             # 事件里的特写/互动只用这次的 cue，不叠加事件动作（用户点单特写时
             # 只要特写提示词）；场景仍沿用事件当前地点。
-            scene = self._event_photo_scene(await self._get_scene())[0]
+            life_scene = await self._get_scene()
+            scene = self._event_photo_scene(life_scene)[0]
             model = str(self._cfg("model", DEFAULT_SELFIE_MODEL))
             style = self._style(style_override)
             if (cue or {}).get("sketch_id") is not None and style != STYLE_DOLL:
@@ -3112,7 +3119,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
                 source = "closeup_cos" if cos_name else "closeup"
             entry = self._save_selfie(
                 img, scene, look, str(getattr(event, "unified_msg_origin", "") or ""),
-                sender, caption, source=source,
+                sender, caption, source=source, life=life_scene,
             )
             self._schedule_self_note(entry)
             if not is_admin:
@@ -3207,9 +3214,19 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
 
     def _save_selfie(self, img: bytes, scene: dict, look: dict,
                      umo: str, sender: str, caption: str,
-                     source: str = "chat", visual: str = "") -> dict | None:
-        """把发出去的自拍存盘并记到 state["selfies"]，模型下次就能想起来。"""
+                     source: str = "chat", visual: str = "",
+                     life: dict | None = None) -> dict | None:
+        """把发出去的自拍存盘并记到 state["selfies"]，模型下次就能想起来。
+
+        life 是「拍照时的生活状态」（日程场景）：这张照片可能为了取景换了房间
+        或事件动作，那个是照片场景，不能覆盖生活状态；两者分开记，聊天被问到时
+        才不会把「照片里的姿势」当成「这一小时在做的事」。
+        """
         try:
+            life = life if isinstance(life, dict) else {}
+            life_activity = " ".join(str(life.get("activity") or "").split())[:80]
+            life_desc = " ".join(str(life.get("desc") or "").split())[:160]
+            life_outfit = " ".join(str(life.get("outfit") or "").split())[:60]
             path = os.path.join(
                 self._selfie_dir(),
                 "selfie_" + self.clock.strftime("%Y%m%d_%H%M%S") + "_"
@@ -3227,6 +3244,9 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
                 "desc": scene.get("desc"),
                 "activity": scene.get("activity"),
                 "outfit": look.get("name"),
+                "life_desc": life_desc,
+                "life_activity": life_activity,
+                "life_outfit": life_outfit,
                 "caption": caption,
                 "path": path,
                 "dhash": hashes.get("dhash"),
@@ -3352,23 +3372,41 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         text = text.replace("&", "＆").replace("<", "＜").replace(">", "＞")
         return text if len(text) <= limit else text[:limit - 1] + "…"
 
+    @staticmethod
+    def _facts_outfit(name) -> str:
+        """把「条件参考图服装」这类内部占位名换成能读的说法。"""
+        text = " ".join(str(name or "").split())
+        if not text or text == CONDITION_REF_NAME:
+            return "参考图那套"
+        if text.startswith("cos "):
+            return text + "的服装"
+        return text
+
     def _format_injected_memory_entry(self, e: dict) -> str:
-        """Request-only compact view; leave shared/archive formatting unchanged."""
+        """Request-only compact view; leave shared/archive formatting unchanged.
+
+        拍照时的生活状态和照片画面分开写：照片可能为了取景换了房间或动作，
+        那不是「这一小时在做的事」，混在一起写模型就会改口。
+        """
         clip = self._memory_injection_text
+        life = str(e.get("life_activity") or "").strip()
+        photo_act = str(e.get("activity") or "").strip()
+        doing = life or photo_act
         line = (
             f"- {clip(self._fmt_ts(e.get('ts')), 20)}"
             f"（{clip(self._note_kind(e.get('source')), 16)}）"
-            f"{clip(self._activity_phrase(e.get('activity')), 40)}，"
-            f"穿{clip(e.get('outfit') or '平时的衣服', 40)}"
+            f"拍照时：{clip(doing or '在外面', 40)}，"
+            f"穿{clip(self._facts_outfit(e.get('life_outfit') or e.get('outfit')), 40)}"
         )
         visual = self._normalize_visual(e.get("visual") or "")
         if visual:
-            line += f"。照片里：{clip(visual, 120)}"
+            line += (f"。照片画面：{clip(visual, 120)}"
+                     "（画面里的姿势只是拍照时摆的，不代表这一小时在做这件事）")
         else:
-            line += f"，背景是{clip(e.get('desc'), 60)}"
+            line += f"，照片背景是{clip(e.get('desc'), 60)}"
         caption = clip(e.get("caption"), 80)
         if caption:
-            line += f"（你当时配文：「{caption}」）"
+            line += f"（当时的配文，口语，别当事实：{caption}）"
         return line
 
     @staticmethod
@@ -3382,7 +3420,8 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             "标了「内部更新」的只当自己知道，不用复述。）\n"
         )
         closing = (
-            "\n注意：照片里的人是你本人；照片细节以「照片里：」描述为准。"
+            "\n注意：照片里的人是你本人；照片细节以「照片画面：」描述为准，"
+            "但画面里的姿势只是拍照时摆的，不代表你这一小时在做这件事。"
             "没有照片描述时只按场景穿着回答，不编造人物或细节。"
             "\n</selfie_memory>"
         )
@@ -3544,6 +3583,106 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             return ""
         return self._render_memory_injection(lines)
 
+    @staticmethod
+    def _life_query_kind(text: str) -> str:
+        """这句话是不是在问可核实的事（在干嘛 / 在哪 / 天气 / 几点 / 今天做了什么）。
+
+        返回命中的说法（日志用），不是这类问题就返回空串。只用来决定这一轮要不要
+        现查事实，不拦截消息、也不改回复。
+        """
+        match = LIFE_QUERY_PAT.search(str(text or ""))
+        return str(match.group(0)) if match else ""
+
+    async def _life_facts_note(self, event) -> str:
+        """被问到时才现查一次「现在在哪 / 在做什么 / 天气 / 今天做了什么」。
+
+        不常驻注入：平时每轮塞一段背景会拖慢回答。查不到就明确写查不到，免得模型
+        自己编温度或地点；照片只写「拍照时的状态」和「照片画面」，并说明画面里的
+        姿势不代表这一小时在做的事。
+        """
+        try:
+            now = self.clock.time()
+            local = self.clock.localtime(now)
+            hour = int(local.tm_hour)
+            clock_txt = self.clock.strftime("%Y-%m-%d %H:%M", local)
+            weekday = "周" + "一二三四五六日"[int(local.tm_wday)]
+            hour_key = self.clock.strftime("%Y-%m-%d %H", local)
+            scene = self.state.get("scene") if isinstance(self.state.get("scene"), dict) else {}
+            if not scene or str(scene.get("hour_key") or "") != hour_key:
+                try:
+                    scene = await self._get_scene()
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"[selfie] 现查场景失败，用上一次的: {e!r}")
+                    fallback = self.state.get("scene")
+                    scene = fallback if isinstance(fallback, dict) else scene
+            clip = self._memory_injection_text
+            lines = [f"现在：{clock_txt} {weekday}"]
+            city = str(scene.get("city") or self.state.get("city") or "").strip()
+            district = str(scene.get("district") or "").strip()
+            place = " · ".join(part for part in (city, district) if part)
+            if place:
+                lines.append(f"所在地：{place}｜{clip(scene.get('desc') or '位置不明', 100)}")
+            elif scene.get("desc"):
+                lines.append(f"所在地：{clip(scene.get('desc'), 100)}")
+            weather = scene.get("weather") if isinstance(scene.get("weather"), dict) else {}
+            if not weather.get("available"):
+                cached = self.state.get("weather")
+                if isinstance(cached, dict) and cached.get("available"):
+                    weather = cached
+            if weather.get("available") and weather.get("temp") is not None:
+                lines.append(f"天气：{weather.get('desc') or '天气'} {weather['temp']}℃")
+            else:
+                lines.append("天气：查不到（不要编温度，就说天气没查到）")
+            doing = str(scene.get("activity") or "").strip()
+            if doing:
+                lines.append(f"在做什么：{clip(doing, 60)}")
+            outfit = self._facts_outfit(scene.get("outfit"))
+            if outfit:
+                lines.append(f"穿着：{outfit}")
+            today = self.clock.strftime("%Y-%m-%d", local)
+            records = ((self.state.get("living") or {}).get("records") or {}).get(today) or []
+            timeline = []
+            last_act = ""
+            for row in records:
+                if not isinstance(row, dict):
+                    continue
+                act = str(row.get("activity") or "").strip()
+                at = str(row.get("at") or "").strip()
+                if not act or len(at) < 16 or act == last_act:
+                    continue
+                timeline.append(f"{at[11:16]} {act}")
+                last_act = act
+            if timeline:
+                lines.append("今天：" + " → ".join(timeline[-6:]))
+            plan = ""
+            try:
+                plan = self._next_plan_text(hour, scene)
+            except Exception:  # noqa: BLE001
+                plan = ""
+            if plan:
+                lines.append(f"接下来：{plan}")
+            photo = next((e for e in reversed(self.state.get("selfies") or [])
+                          if isinstance(e, dict) and e.get("ts")), None)
+            if photo:
+                life = str(photo.get("life_activity") or photo.get("activity") or "").strip()
+                visual = self._normalize_visual(photo.get("visual") or "")
+                photo_line = f"最近一张照片：{self._fmt_ts(photo.get('ts'))} 拍的"
+                if life:
+                    photo_line += f"，拍照时的状态是「{clip(life, 50)}」"
+                if visual:
+                    photo_line += f"；照片画面：{clip(visual, 90)}"
+                lines.append(photo_line + "（画面里的姿势只是拍照时摆的，不代表你这一小时一直在做这件事）")
+            opening = (
+                "<life_facts>\n"
+                "（对方在问你此刻的情况，下面是你现查到的真实数据，只按这里回答，不要编。"
+                "只回答他问的那一点，不要把时间线整条背出来；这里没写到的就说「不确定」。"
+                "照片里的姿势只是拍照时摆的，别把它当成你这会儿在做的事。）\n"
+            )
+            return opening + "\n".join(lines) + "\n</life_facts>"
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[selfie] 现查生活事实失败: {e!r}")
+            return ""
+
     def _remember_livingmemory_target(self, event) -> None:
         """记住最近跟角色聊过天的会话，供日记同步到 LivingMemory 时算 scope。
 
@@ -3606,25 +3745,35 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
 
     @filter.on_llm_request()
     async def inject_selfie_memory(self, event: AstrMessageEvent, req) -> None:
-        """每次 LLM 请求前，把「自己发过哪些照片、照片里有什么」塞进本轮上下文。"""
+        """每次 LLM 请求前注入本轮需要的事实。
+
+        - 对方在问「在干嘛 / 在哪 / 天气 / 几点 / 今天做了什么」：现查一次真实状态再注入，
+          平时不常驻，免得每轮塞一段背景拖慢回答
+        - 其它时候仍然只注入照片记忆（她发过哪些照片、照片里有什么）
+        """
         self._remember_livingmemory_target(event)
         try:
-            note = await self._selfie_memory_note(event)
+            query = self._life_query_kind(self._clean_text(event))
+            note = (await self._life_facts_note(event) if query
+                    else await self._selfie_memory_note(event))
             if not note:
                 return
             # 首选 extra_user_content_parts：不会被写进历史，也不会被群聊插件重写 system_prompt 时丢掉
             parts = getattr(req, "extra_user_content_parts", None)
             if parts is not None and TextPart is not None:
                 for part in parts:
-                    if "<selfie_memory>" in str(getattr(part, "text", "") or ""):
+                    text = str(getattr(part, "text", "") or "")
+                    if "<selfie_memory>" in text or "<life_facts>" in text:
                         return
                 parts.append(TextPart(text=note).mark_as_temp())
             else:
                 current = str(getattr(req, "system_prompt", "") or "")
-                if "<selfie_memory>" in current:
+                if "<selfie_memory>" in current or "<life_facts>" in current:
                     return
                 req.system_prompt = (current + "\n\n" + note) if current else note
-            if not getattr(self, "_selfie_memory_logged", False):
+            if query:
+                logger.debug(f"[selfie] 生活事实已注入（触发词={query}，{len(note)} 字）")
+            elif not getattr(self, "_selfie_memory_logged", False):
                 self._selfie_memory_logged = True
                 logger.info(
                     f"[selfie] 照片记忆已注入（{len(note)} 字，含照片描述），"
@@ -3908,8 +4057,15 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         )
 
     def _tongue_line(self) -> str:
-        """提示词里出现「舌」时，从几个舌头约束写法里随机挑一个。"""
-        return self.rng.choice(TONGUE_STRUCTURE_VARIANTS)
+        """提示词里出现「舌」时，从几个舌头约束写法里随机挑一个。
+
+        开了舌钉模式（`tongue_stud`）再补一条舌钉要求：舌面正中只有一颗银色小圆珠，
+        舌头仍是一整片，用来压掉分舌 / 裂舌这类诡异画面。
+        """
+        line = self.rng.choice(TONGUE_STRUCTURE_VARIANTS)
+        if bool(self._cfg("tongue_stud", False)):
+            line = f"{line}；{TONGUE_STUD_LINE}"
+        return line
 
     async def _scene_adapt_prompt(self, prompt: str, scene: dict, look: dict,
                                   cue_text: str = "") -> str:
@@ -6022,9 +6178,18 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         if len(doing_line) > 24:
             # 事件动作正文是长篇生图提示词，不能当聊天素材喂给模型。
             doing_line = ""
-        look_name = str((look or {}).get("name") or "").strip()
+        look_name = str((look or {}).get("caption") or (look or {}).get("name") or "").strip()
         if len(look_name) > 16:
             look_name = ""
+        weather = (scene or {}).get("weather") if isinstance(scene, dict) else {}
+        weather_line = ""
+        if isinstance(weather, dict) and weather.get("available") and weather.get("temp") is not None:
+            weather_line = f"{weather.get('desc') or '天气'} {weather['temp']}℃"
+        time_line = ""
+        try:
+            time_line = self.clock.strftime("%H:%M")
+        except Exception:  # noqa: BLE001 - 配文是旁路，时钟缺失也不该影响存档
+            time_line = ""
         system, prompt = dialogue.caption_prompts(
             persona=await self._persona_prompt(event, conversation_persona),
             kind=kind,
@@ -6034,6 +6199,8 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             cos_name=cos_name,
             user_text=self._clean_text(event) if event is not None else "",
             history=history,
+            time_line=time_line,
+            weather_line=weather_line,
         )
         return dialogue.usable_caption(
             await self._llm_text(system, prompt, timeout=12, retries=0)
@@ -6083,7 +6250,8 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
                          costume: dict | None = None,
                          force_costume: bool = False) -> None:
         try:
-            scene, _event_action = self._event_photo_scene(await self._get_scene())
+            life_scene = await self._get_scene()
+            scene, _event_action = self._event_photo_scene(life_scene)
             scene = self._roll_home_room(scene)
             model = str(self._cfg("model", DEFAULT_SELFIE_MODEL))
             style = self._style(style_override)
@@ -6130,7 +6298,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             entry = self._save_selfie(
                 img, scene, look,
                 getattr(event, "unified_msg_origin", ""),
-                sender, caption, source="chat",
+                sender, caption, source="chat", life=life_scene,
             )
             self._schedule_self_note(entry)
             if not is_admin:
@@ -6274,7 +6442,8 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         if not force and not self._qzone_budget_left():
             logger.info("[selfie] 今天空间说说的配图额度已用完，顺延")
             return False
-        scene = self._event_photo_scene(await self._get_scene())[0]
+        life_scene = await self._get_scene()
+        scene = self._event_photo_scene(life_scene)[0]
         diary = await self._diary_text(scene)
         model = str(self._cfg("qzone_model", DEFAULT_QZONE_MODEL))
         await self._ensure_ref_day(scene)
@@ -6305,7 +6474,8 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         logger.info(
             f"[selfie] 已自动发布空间说说: {diary[:60]}（tid={getattr(post, 'tid', '?')}）"
         )
-        self._save_selfie(img, scene, look, "qzone", "", diary, source="qzone")
+        self._save_selfie(img, scene, look, "qzone", "", diary, source="qzone",
+                          life=life_scene)
         if not force:
             self._bump_qzone_budget()
         days = self.rng.uniform(QZONE_MIN_DAYS, QZONE_MAX_DAYS)
