@@ -1885,7 +1885,28 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _search_character_images(self, name: str, *, rejected=()) -> list[dict]:
+    @staticmethod
+    def _known_cos_work(name: str) -> str:
+        """角色名在插件自带角色池里时直接给出作品名，省得搜图把「白芷」当成中药。"""
+        def norm(value):
+            return "".join(ch for ch in str(value or "").casefold() if ch.isalnum())
+
+        key = norm(name)
+        if not key:
+            return ""
+        pools = (POPULAR_COS_CHARACTERS, TOUHOU_COS_CHARACTERS,
+                 GENSHIN_COS_CHARACTERS, WUTHERING_COS_CHARACTERS,
+                 VTUBER_COS_CHARACTERS)
+        for pool in pools:
+            for row in pool:
+                if not isinstance(row, dict):
+                    continue
+                labels = [row.get("name"), *(row.get("aliases") or [])]
+                if any(norm(label) == key for label in labels):
+                    return str(row.get("work") or "").strip()
+        return ""
+
+    async def _search_character_images(self, name: str, *, rejected=(), work: str = "") -> list[dict]:
         """默认智能消歧并排序，由用户确认角色与服装；关闭开关保留旧搜索"""
         if bool(self._cfg("cos_smart_search", True)):
             try:
@@ -1901,7 +1922,8 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
                 return await self._search_cos_quick_candidates(query, excluded_urls=excluded_urls)
             result = await search_cos_images(
                 request, chat=self._cos_search_chat, search=search,
-                download=self._download_image, store=store, rejected=rejected)
+                download=self._download_image, store=store, rejected=rejected,
+                work_hint=str(work or ""))
             logger.info(f"[selfie] 智能 cos 搜索「{name}」: {result.reason}，"
                         f"{len(result.items)} 张候选（{result.items[0].get('source') if result.items else '无'}）")
             if not result.items:
@@ -2530,7 +2552,8 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
                                           "rejected": rejected} if smart else {})
             self._save_state()
             await event.send(MessageChain([Plain("我按你补充的条件重新找一下～" if rejected else f"我去搜一下「{cos_name}」长什么样～")]))
-            candidates = await self._search_character_images(cos_name, rejected=rejected)
+            candidates = await self._search_character_images(
+                cos_name, rejected=rejected, work=self._known_cos_work(cos_name))
             if not candidates:
                 await event.send(MessageChain([
                     Plain((f"暂时没找到能发给你确认的「{cos_name}」候选图，"
@@ -2915,7 +2938,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             query = f"{name}（{work}）" if work else name
             try:
                 rows = await asyncio.wait_for(
-                    self._search_character_images(query), timeout=90)
+                    self._search_character_images(query, work=work), timeout=90)
             except asyncio.TimeoutError:
                 logger.warning(f"[selfie] 随机 cos 搜「{name}」超时，换一个")
                 continue
@@ -3043,18 +3066,26 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
 
     @staticmethod
     def _guess_matches(text, name, aliases) -> bool:
-        """猜的名字是否命中：忽略标点和空格，别名和简称都算。"""
+        """猜的名字是否命中：忽略标点和空格，别名和简称都算。
+
+        单字角色名（琴 / 荧 / 椿）只认整字命中，免得「雷」被当成雷姆这类误判；
+        两个字以上的名字才允许互相包含。
+        """
         def norm(value):
             return "".join(ch for ch in str(value or "").casefold() if ch.isalnum())
 
         guess = norm(text)
-        if len(guess) < 2:
+        if not guess:
             return False
         for label in [str(name or ""), *[str(a) for a in (aliases or [])]]:
             target = norm(label)
-            if len(target) < 2:
+            if not target:
                 continue
-            if guess == target or guess in target or target in guess:
+            if guess == target:
+                return True
+            if len(guess) < 2 or len(target) < 2:
+                continue
+            if guess in target or target in guess:
                 return True
         return False
 
@@ -5460,7 +5491,13 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
                 "  随机挑一个热门角色直接出片，你有 5 次机会猜角色名；\n"
                 "  猜对、5 次用完或说「揭晓答案」都会发角色参考图、作品和名字\n"
                 "· 随机东方 cos：随机东方cos、东方随机cos\n"
-                "  只从 50 个东方角色里抽，玩法同上"
+                "  只从 50 个东方角色里抽，玩法同上\n"
+                "· 随机原神 cos：随机原神cos、原神随机cos\n"
+                "  只从 69 个原神女角色里抽，玩法同上\n"
+                "· 随机鸣潮 cos：随机鸣潮cos、鸣潮随机cos\n"
+                "  只从 31 个鸣潮女角色里抽，玩法同上\n"
+                "· 随机皮套人 cos：随机皮套人cos、随机vtuber cos\n"
+                "  只从 36 个热门 VTuber 里抽，玩法同上"
             ),
             (
                 "【互动与其他】\n"
@@ -5552,6 +5589,27 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             if RANDOM_TOUHOU_COS_PAT.search(text) and COS_KEYWORD_PAT.search(text):
                 if await self._handle_random_cos_request(
                         event, text, sender, is_admin, TOUHOU_COS_CHARACTERS):
+                    event.stop_event()
+                return
+
+            # 0.045) 随机原神 cos：只从原神角色池抽
+            if RANDOM_GENSHIN_COS_PAT.search(text) and COS_KEYWORD_PAT.search(text):
+                if await self._handle_random_cos_request(
+                        event, text, sender, is_admin, GENSHIN_COS_CHARACTERS):
+                    event.stop_event()
+                return
+
+            # 0.046) 随机鸣潮 cos：只从鸣潮角色池抽
+            if RANDOM_WUTHERING_COS_PAT.search(text) and COS_KEYWORD_PAT.search(text):
+                if await self._handle_random_cos_request(
+                        event, text, sender, is_admin, WUTHERING_COS_CHARACTERS):
+                    event.stop_event()
+                return
+
+            # 0.047) 随机皮套人 cos：只从 VTuber 池抽
+            if RANDOM_VTUBER_COS_PAT.search(text) and COS_KEYWORD_PAT.search(text):
+                if await self._handle_random_cos_request(
+                        event, text, sender, is_admin, VTUBER_COS_CHARACTERS):
                     event.stop_event()
                 return
 
@@ -6783,14 +6841,30 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         logger.info(
             f"[selfie] 已自动发布空间说说: {diary[:60]}（tid={getattr(post, 'tid', '?')}）"
         )
-        self._save_selfie(img, scene, look, "qzone", "", diary, source="qzone",
-                          life=life_scene)
-        if not force:
-            self._bump_qzone_budget()
-        days = self.rng.uniform(QZONE_MIN_DAYS, QZONE_MAX_DAYS)
-        self.state["next_qzone_at"] = self._qzone_next_at(days)
-        self._save_state()
+        # 说说已经发出去了：下面的记账、额度、排期再出错，也不能让这张图一小时后
+        # 又被当成「失败重试」发一遍（之前就是这里抛异常，导致每天连发两条）
+        try:
+            self._save_selfie(img, scene, look, "qzone", "", diary, source="qzone",
+                              life=life_scene)
+            if not force:
+                self._bump_qzone_budget()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[selfie] 空间说说已发布，但记录失败（不再重发）: {e!r}")
+        self._schedule_next_qzone()
         return True
+
+    def _schedule_next_qzone(self, days: float | None = None) -> float:
+        """排下一次自动发说说的时间；算不出来就顺延到下一个白天时段，绝不抛错。"""
+        try:
+            if days is None:
+                days = self.rng.uniform(QZONE_MIN_DAYS, QZONE_MAX_DAYS)
+            when = float(self._qzone_next_at(days))
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[selfie] 计算下次发说说时间失败，顺延一个时段: {e!r}")
+            when = float(self._qzone_window_start(self.clock.time() + 86400))
+        self.state["next_qzone_at"] = when
+        self._save_state()
+        return when
 
     async def _maybe_qzone_post(self) -> None:
         now = self.clock.time()
@@ -6799,9 +6873,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         except Exception:
             next_at = 0
         if not next_at:
-            self.state["next_qzone_at"] = self._qzone_next_at(
-                self.rng.uniform(QZONE_MIN_DAYS, QZONE_MAX_DAYS))
-            self._save_state()
+            self._schedule_next_qzone()
             return
         if now < next_at:
             # 旧版本留下的时间点可能正好在半夜，发现就挪到下一个白天时段
@@ -6815,8 +6887,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             self._save_state()
             return
         if not self._qzone_budget_left():
-            self.state["next_qzone_at"] = self._qzone_next_at(1.0)
-            self._save_state()
+            self._schedule_next_qzone(1.0)
             return
         ok = False
         try:
@@ -6824,7 +6895,10 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         except Exception as e:
             logger.error(f"[selfie] 自动空间说说失败: {e!r}")
         if not ok:
-            self.state["next_qzone_at"] = self._qzone_retry_at(now + 3600)
+            try:
+                self.state["next_qzone_at"] = self._qzone_retry_at(now + 3600)
+            except Exception:  # noqa: BLE001
+                self.state["next_qzone_at"] = now + 3600
             self._save_state()
 
     async def terminate(self) -> None:

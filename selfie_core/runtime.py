@@ -68,3 +68,8 @@ class RandomSource:
 
     def randint(self, a, b):
         return self._source.randint(a, b)
+
+    def randrange(self, start, stop=None, step=1):
+        if stop is None:
+            return self._source.randrange(start)
+        return self._source.randrange(start, stop, step)

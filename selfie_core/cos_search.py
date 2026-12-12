@@ -192,7 +192,8 @@ async def _bounded(awaitable, timeout):
 
 
 async def search_cos_images(user_request, *, chat, search, download, store,
-                            total_timeout=60.0, chat_timeout=15.0, rejected=()):
+                            total_timeout=60.0, chat_timeout=15.0, rejected=(),
+                            work_hint=""):
     """Return up to five candidates (most likely first) for the user to confirm.
 
     The ``search`` callback performs the web image search and returns results
@@ -219,7 +220,7 @@ async def search_cos_images(user_request, *, chat, search, download, store,
     try:
         return await _bounded(
             _pipeline(user_request, chat, search, download, store, chat_timeout, exclusions,
-                      asyncio.get_running_loop().time() + total_timeout),
+                      asyncio.get_running_loop().time() + total_timeout, work_hint),
             timeout=total_timeout)
     except asyncio.CancelledError:
         raise
@@ -243,7 +244,8 @@ def _original_name(request, proposed):
     return ""
 
 
-async def _pipeline(request, chat, search, download, store, chat_timeout, exclusions, deadline):
+async def _pipeline(request, chat, search, download, store, chat_timeout, exclusions, deadline,
+                    work_hint=""):
     def remaining():
         return max(0.0, deadline - asyncio.get_running_loop().time())
 
@@ -263,6 +265,8 @@ async def _pipeline(request, chat, search, download, store, chat_timeout, exclus
         "不要列简称、称号、其他人物、不同版本或作品名。若只知道单名且那是官方全名则保留。"
         "search_queries按命中可能性排序，最多3条，将角色全名与作品的常见称呼、"
         "明确指定的服装或版本合成简洁关键词；可用常见译名，勿搜索无关同名人物。"
+        "角色名本身是普通词时必须带上作品名（例如白芷是中药、琴是乐器，要写成「白芷 鸣潮」「琴 原神」），"
+        "任何一条 search_queries 都不能只有角色名。"
         "结合原请求与用户纠正消歧：最新明确纠正最高优先级，保留未被纠正的原角色名。"
         "search_hint只作次要搜索偏好，不能覆盖明确角色/作品/服装。"
         "只有在没有明确作品要求时才可根据简称推断最可能的作品；"
@@ -285,6 +289,14 @@ async def _pipeline(request, chat, search, download, store, chat_timeout, exclus
     except Exception:
         return CosSearchResult(reason="parse_error")
     name, work = identity["canonical_name"].strip(), identity["work"].strip()
+    # 调用方已经知道作品（随机 cos 的角色池）时以调用方为准：模型偶尔会把
+    # 「白芷」认成中药或漏掉作品，作品名一丢就会搜出一堆实物图
+    hinted = work_hint.strip() if isinstance(work_hint, str) else ""
+    if (len(hinted) > 80
+            or any(unicodedata.category(c).startswith("C") for c in hinted)):
+        hinted = ""
+    if hinted:
+        work = hinted
     aliases = [label.strip() for label in identity["aliases"]]
     labels = {_normalize(label) for label in [name, *aliases]}
     # If the model repeats a substring of a more specific name, do not treat
@@ -304,21 +316,34 @@ async def _pipeline(request, chat, search, download, store, chat_timeout, exclus
     # Reserve plain-name queries for character indexes, including localized aliases.
     # 罗马字 / 英文别名排在前面：AniList 这类来源只认原文或罗马字，先用别名
     # 查一次，才能和萌娘、Bangumi 一起贡献候选
-    queries = [query.strip() for query in identity.get("search_queries", [])]
+    # 纯角色名必须带上作品名再搜：白芷是中药、琴是乐器、荧是化学词，
+    # 只发角色名时 360 / 必应 / 萌娘都会返回同名实物或无关条目
+    def _with_work(term):
+        if not isinstance(term, str):
+            return ""
+        text = term.strip()
+        if not text or not work:
+            return text
+        key = _normalize(text)
+        if key not in labels or (work_key and work_key in key):
+            return text
+        return f"{text} {work}"
+
+    queries = [_with_work(query.strip()) for query in identity.get("search_queries", [])]
     terms, term_keys = [], set()
     aliases_ordered = sorted(
         (alias for alias in aliases if _normalize(alias) not in fragments),
         key=lambda alias: (not alias.isascii(), alias))
-    plain_names = [name, *aliases_ordered]
+    plain_names = [_with_work(label) for label in [name, *aliases_ordered]]
     if len({_normalize(label) for label in plain_names}) > 1:
         order = [*queries[:1], *plain_names, *queries[1:]]
         limit = 4
     else:
-        order = [*queries[:2], name, *queries[2:]]
+        order = [*queries[:2], _with_work(name), *queries[2:]]
         limit = 3
     # Try the literal spelling first, then any context queries that preserve it.
     # Other spellings and direct links stay in the fallback tier.
-    exact_terms = [original] if original else []
+    exact_terms = [_with_work(original)] if original else []
     exact_queries = [query for query in queries if original_key and original_key in _normalize(query)
                      and not any(label not in original_key and label in _normalize(query)
                                  for label in labels)]
