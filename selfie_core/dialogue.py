@@ -266,18 +266,22 @@ _FRESH_CLAIM_PAT = re.compile(
 )
 
 
+def ack_key(text):
+    """Compare the opening even when punctuation or the shutter setting changes."""
+    value = str(text or "")
+    for token in _SHUTTER_TOKENS:
+        value = value.replace(token, "")
+    first = re.split(r"[。！？!?\n]", value, maxsplit=1)[0]
+    return re.sub(r"[\W_]+", "", first).casefold()
+
+
 def usable_ack(text, *, recent=(), max_len=90):
-    """接单话的额外校验：敷衍口头禅和跟最近重复的说法一律退回兜底。"""
-    value = usable_reply(text, keep_lines=True, max_len=max_len)
-    if not value:
+    """Allow short chat replies, but reject repeated openings and invented trips."""
+    value = usable_reply(text, min_len=1, keep_lines=True, max_len=max_len)
+    first = ack_key(value)
+    if not first or first.startswith(_ACK_CLICHES) or _FRESH_CLAIM_PAT.search(value):
         return ""
-    first = value.split("\n")[0].replace(KACHA, "").strip(" ，,、")
-    if any(first.startswith(word) for word in _ACK_CLICHES):
-        return ""
-    if _FRESH_CLAIM_PAT.search(value):
-        return ""
-    tips = [str(item).replace(KACHA, "").strip(" ，,、") for item in recent if str(item).strip()]
-    if first and any(first == tip for tip in tips[-6:]):
+    if first in {ack_key(line) for line in recent[-6:]}:
         return ""
     return value
 
@@ -371,54 +375,24 @@ def history_lines(history, *, limit=8, width=80):
 
 def ack_prompts(*, persona, user_text, scene_line="", action_line="",
                 detail="", history=(), mark=True, recent=()):
-    """Prompts for the pre-photo reply (order accepted, first sentence 咔嚓)."""
+    """Let the persona answer the current turn. Formatting is handled locally."""
     system = (
-        f"{persona}\n"
-        "你正在 QQ 上和对方聊天，刚收到一个拍照请求。"
-        "像平时聊天那样回他一句：先回应他这句话本身（他在问什么就答什么、在调侃就接住），"
-        "再自然地让他知道你已经答应、这就去拍。"
-        "只输出你要发出去的文字，不要旁白、不要括号动作描写、不要引号、不要 emoji。"
+        f"{persona}\n\n"
+        "继续刚才的聊天。你打算拍照，图稍后单独发。现在只发你此刻会说的那句话。"
+        "对方有话题就接着聊，简单的请求回几个字也行。无需每次都确认、报行程、"
+        "开玩笑或表现某个性格特点。不要编造经历，不写旁白、动作或拍照音效。"
     )
-    blocks = [f"对方刚说：{user_text or '（他没说话，只是想要一张照片）'}"]
-    if scene_line:
-        blocks.append(f"你现在的处境：{scene_line}（这是你此刻真实的位置和状态，只能按这个说，"
-                      "不要另外编行程）")
-    if action_line:
-        blocks.append(f"接下来你要做的是：{action_line}")
-    if detail:
-        blocks.append(f"补充情况：{detail}")
-    if recent:
-        blocks.append(
-            "你最近几次接单是这么说的：" + " / ".join(str(line) for line in recent[:6])
-            + "\n这次别再用一样的开头和句式，换个说法。"
-        )
+    blocks = []
     if history:
-        blocks.append("刚才的聊天（从早到晚）：\n" + "\n".join(history))
-    blocks.append(
-        "不要用「行行行」「行吧行吧」「好好好」「来了来了」这类敷衍口头禅开头；"
-        "不要编造上面处境里没有的行程（比如「刚从外面回来」「刚下班」「刚吃完饭」），"
-        "整段都不要用「刚」交代行踪或刚做完的事，"
-        "你此刻在哪儿、在做什么以上面的处境为准。"
-    )
-    if mark:
-        blocks.append(
-            "要求：写成两行。第一行先接住对方这句话——答应下来，顺便带点你此刻的情绪"
-            "（吐槽、撒娇、反问都行，别端着）；"
-            f"这一行的结尾就是{KACHA}两个字，不要把它放在开头，行末也别再加别的标点。"
-            "第二行再顺口说一句你手上正在忙什么（别交代刚去过哪、刚做完什么）。"
-            "两行都是第一人称口语，各 8~25 字，不要引号、不要 emoji、不要解释；"
-            "上面没给过的具体菜名、人名、物品不要凭空编。"
-        )
-    else:
-        blocks.append(
-            "要求：写成两行。第一行先接住对方这句话——答应下来，顺便带点你此刻的情绪"
-            "（吐槽、撒娇、反问都行，别端着）；第二行再顺口说一句你手上正在忙什么"
-            "（别交代刚去过哪、刚做完什么）。两行都是第一人称口语，各 8~25 字，"
-            "不要拟声词、不要（咔嚓）或🤳之类的符号、不要引号、不要 emoji、不要解释；"
-            "上面没给过的具体菜名、人名、物品不要凭空编。"
-        )
-    return system, "\n".join(blocks)
-
+        blocks.append("前面的聊天（仅供衔接）：\n" + "\n".join(history))
+    facts = [part for part in (scene_line, action_line, detail) if part]
+    if facts:
+        blocks.append("拍摄背景（按需使用，不必复述）：\n" + "\n".join(facts))
+    if recent:
+        blocks.append("上次你回的是「" + clean_reply(recent[-1], limit=40)
+                      + "」，这次顺着新消息聊，不重复上一句。")
+    blocks.append(f"对方刚说：{user_text or '想看一张照片'}")
+    return system, "\n\n".join(blocks)
 
 
 def caption_prompts(*, persona, kind, scene_line="", doing_line="", look_line="",

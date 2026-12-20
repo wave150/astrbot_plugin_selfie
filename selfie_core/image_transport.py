@@ -52,7 +52,7 @@ class ImageTransportMixin:
     def _image_sites(self) -> list:
         """生图站点列表：[(api_base, api_key, max_refs), ...]，主站在前、备用站在后。
 
-        max_refs：这个站最多吃几张参考图。实测备用站 initapi 只吃 1 张（2 张直接 500）。
+        max_refs 用于常规参考图。线稿另附，具体人物和服装图由工作台槽位决定。
         """
         sites = []
         base, key = self._api()
@@ -74,7 +74,7 @@ class ImageTransportMixin:
 
 
     def _image_plan(self, model: str) -> list:
-        """出图尝试计划：[主站（模型链，双图），之后副站（只一次，单图）]。"""
+        """Try primary models in order, then the backup once with its own limit."""
         sites = self._image_sites()
         if not sites:
             return []
@@ -151,18 +151,12 @@ class ImageTransportMixin:
             raise RuntimeError("没有配置生图主站地址或密钥")
         # 只用 OpenAI 兼容接口：主站（模型链）-> 副站（只试一次）
         if True:
-            # 用户定的策略：主站（双图，模型链）-> 副站（单图，只试一次）-> 失败就报错
             plan = self._image_plan(model)
-            if pose_image:
-                capable = []
-                for site in plan:
-                    if site[2] >= 2:
-                        capable.append(site)
-                    else:
-                        logger.info(f"[selfie] 线稿参考特写跳过{site[4]}站点：最多支持 {site[2]} 张参考图，需要至少两张")
-                plan = capable
-                if not plan:
-                    raise ValueError("线稿参考特写需要支持至少两张参考图的生图站，请检查主站或副站的参考图张数设置")
+            if pose_image and not plan:
+                raise ValueError("线稿参考特写需要配置可用的生图主站或副站")
+            if pose_image and not api_base:
+                # A backup configured on its own still needs its own reference set.
+                plan = [(*plan[0][:3], model, "backup")]
             if not plan:
                 plan = [(api_base, api_key, 2, model, "primary")]
             last_err = None
@@ -171,6 +165,12 @@ class ImageTransportMixin:
                 gap = float(self._cfg("image_min_gap_seconds", 12) or 12)
             except Exception:
                 gap = 12.0
+            # Explicit requests such as cosplay can bypass the ordinary outfit planner.
+            library_getter = getattr(self, "_ref_library", None)
+            if (main_refs and main_refs != backup_refs and callable(library_getter)
+                    and any(kind == "backup" and limit > 1 for _, _, limit, _, kind in plan)
+                    and library_getter().follows_main()):
+                backup_refs = main_refs
             dead_sites = set()
             for (base, key, max_refs, mdl, kind) in plan:
                 if base in dead_sites:
@@ -225,7 +225,7 @@ class ImageTransportMixin:
         - 换装（head_only）：衣服由提示词决定，参考图只贴头部——多图站点贴
           「正脸 + 侧头」，单图站点只贴正脸；不再自动补全身照或脸部特写。
         - 多图站点：主参考图 + 脸部参考图；cos 双图时脸让位给角色图。
-        - 单图站点（副站只吃 1 张）：
+        - 单图站点：
           · 睡觉房间优先贴素颜三视图（face_ref），夜里卸妆的脸最重要；
           · 其它时候贴 single_ref，没有再用 ref。
         """
@@ -278,18 +278,24 @@ class ImageTransportMixin:
         timeout = aiohttp.ClientTimeout(total=180)
         pose_uploads = None
         if pose_image:
-            if max_refs < 2:
-                raise ValueError("线稿参考特写需要支持至少两张参考图的生图站，请检查主站或副站的参考图张数设置")
-            # 调用方已经把本人面部图排第一，线稿始终第二
-            # 三图站点可保留第三张服装图，两图站点绝不能挤掉脸或线稿
-            identity = next((str(x) for x in (refs or ()) if x), "") \
-                or ref or face_ref or single_ref or ""
-            if not identity:
+            # The request already resolved the site's combined or separate
+            # character references. A pose is always an additional upload.
+            characters = tuple(dict.fromkeys(str(x) for x in refs or () if x))
+            if not characters:
+                if max_refs == 1 and single_ref:
+                    characters = (single_ref,)
+                else:
+                    characters = tuple(dict.fromkeys(x for x in (face_ref, ref) if x))
+                    if not characters and single_ref:
+                        characters = (single_ref,)
+            if not characters:
                 raise RuntimeError("线稿参考特写缺少本人身份参考图，禁止纯文生图")
-            optional = list(dict.fromkeys(str(x) for x in (refs or ())
-                                          if x and str(x) not in (identity, pose_image)))
+            if len(characters) > 2 or pose_image in characters:
+                raise ValueError("线稿需要一张合成参考图或两张独立参考图，另加一张动作线稿")
+            identity = characters[0]
             upload_paths = [(identity, "本人身份参考图"), (pose_image, "线稿参考图")]
-            upload_paths += [(x, "服装参考图") for x in optional[:max(0, max_refs - 2)]]
+            if len(characters) == 2:
+                upload_paths.append((characters[1], "服装参考图"))
             pose_uploads = []
             for path, label in upload_paths:
                 try:
@@ -330,8 +336,9 @@ class ImageTransportMixin:
                         else [ref] + ([face_ref] if face_ref else []))
                 if not pose_image:
                     imgs += [x for x in (extra_images or []) if x and os.path.exists(x)]
-                if len(imgs) > max_refs:
+                if not pose_image and len(imgs) > max_refs:
                     raise RuntimeError(f"当前服务最多支持 {max_refs} 张参考图，本次需要 {len(imgs)} 张")
+                uploaded = []
                 for idx, img_path in enumerate(imgs):
                     try:
                         if pose_uploads is not None:
@@ -344,12 +351,17 @@ class ImageTransportMixin:
                             raise RuntimeError("当前角色身份参考图读取失败，禁止只使用服装参考图生成") from e
                         logger.warning("[selfie] 可选参考图读取失败，跳过该附加图片")
                         continue
+                    uploaded.append(img_path)
                     form.add_field(
-                        "image",
+                        "image[]" if pose_image else "image",
                         img_bytes,
                         filename=f"ref{idx}_{os.path.basename(img_path)}",
                         content_type="image/png",
                     )
+                logger.info(
+                    "[selfie] Image references in upload order: "
+                    + ", ".join(os.path.basename(path) for path in uploaded)
+                )
                 async with session.post(api_base + "/images/edits", data=form) as resp:
                     return resp.status, await resp.json(content_type=None)
 

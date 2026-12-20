@@ -97,7 +97,7 @@ _SAFE_MESSAGES = frozenset({
     "这套衣服没有勾「可脱外套」，请刷新页面后重试",
     "请选择线稿参考特写", "线稿特写不存在，请刷新后重试",
     "线稿参考特写不存在，请刷新线稿列表后重试",
-    "线稿参考特写需要支持至少两张参考图的生图站，请检查主站或副站的参考图张数设置",
+    "线稿参考特写需要配置可用的生图主站或副站",
     "线稿参考特写暂不与角色参考图混用，请单独选择线稿动作",
     "请选择日常特写",
     "请选择互动提示词（先在「添加素材」里添加互动）",
@@ -149,7 +149,7 @@ def safe_error(exc):
     if isinstance(exc, RuntimeError):
         message = str(exc).lower()
         if 'upstream_request_rejected' in message:
-            return '生图上游拒绝了请求（upstream_request_rejected），请检查站点状态与多参考图支持；线稿需要至少两张参考图，单图副站无法接替'
+            return '生图上游拒绝了请求（upstream_request_rejected），请检查站点状态与多参考图支持；线稿需要至少两张参考图，脸和服装分开时共三张'
         if 'content_policy_violation' in message:
             return '生图服务因内容审核拒绝了本次请求，请检查参考图、动作和提示词后再试'
         if '生图失败 http 503' in message:

@@ -10,7 +10,7 @@ from __future__ import annotations
 import base64
 import binascii
 
-from .ref_library import RefLibraryError
+from .ref_library import RefLibraryError, backup_sync_available
 
 REF_ACTIONS = frozenset({
     "ref_library", "save_ref_image", "delete_ref_image", "rename_ref_image",
@@ -57,6 +57,8 @@ def with_builtin(service, snapshot):
     保留这个函数名是为了 workspace.bootstrap 不用改调用点。
     """
     result = dict(snapshot)
+    getter = getattr(getattr(service, "host", None), "_cfg", None)
+    result["backup_sync_available"] = backup_sync_available(getter)
     style_getter = getattr(getattr(service, "host", None), "_style", None)
     result["current_style"] = style_getter() if callable(style_getter) else "realistic"
     return result
@@ -97,13 +99,24 @@ def handle(service, action, payload):
     if action == "save_style_ref":
         image_id = payload.get("image_id") if "image_id" in payload else payload.get("id")
         return with_builtin(service, library.save_style_image(payload.get("style"), image_id))
-    if action == "save_ref_slots":
-        slots = {"main": payload.get("main"), "backup": payload.get("backup")}
+    if action in ("save_ref_slots", "save_ref_conditions"):
+        getter = getattr(getattr(service, "host", None), "_cfg", None)
+        available = backup_sync_available(getter)
+        backup = payload.get("backup")
+        source = payload if action == "save_ref_conditions" else backup
+        follow = source.get("follow_main") if isinstance(source, dict) else None
+        if follow is True and not available:
+            raise RefLibraryError("副站常规参考图上限须大于 1 才能与主站同步，请刷新工作台")
+        if action == "save_ref_conditions":
+            return with_builtin(service, library.save_conditions(
+                payload.get("conditions"), follow_main=follow if available else None))
+        if not available and isinstance(backup, dict):
+            backup = dict(backup)
+            backup.pop("follow_main", None)
+        slots = {"main": payload.get("main"), "backup": backup}
         if "suyan" in payload:
             slots["suyan"] = payload.get("suyan")
         return with_builtin(service, library.save_slots(slots))
-    if action == "save_ref_conditions":
-        return with_builtin(service, library.save_conditions(payload.get("conditions")))
     if action == "save_ref_costume":
         return with_builtin(service, library.save_costume(
             payload.get("id"), payload.get("costume"),

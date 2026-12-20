@@ -56,7 +56,7 @@ try:  # AstrBot package loader
     from .selfie_core.event_materials import action_name, active_event, phase_label, scene_label
     from .selfie_core.sleep import sleep_photo
     from .selfie_core.meal import meal_photo, meal_photo_prompt, meal_text
-    from .selfie_core import dialogue, ref_swap
+    from .selfie_core import context_photo, dialogue, ref_swap
     from .selfie_core import ref_library
     from .selfie_core.weather import fetch_daily_mean, parse_daily_mean
 except ImportError:  # direct local test import
@@ -79,7 +79,7 @@ except ImportError:  # direct local test import
     from selfie_core.event_materials import action_name, active_event, phase_label, scene_label
     from selfie_core.sleep import sleep_photo
     from selfie_core.meal import meal_photo, meal_photo_prompt, meal_text
-    from selfie_core import dialogue, ref_swap
+    from selfie_core import context_photo, dialogue, ref_swap
     from selfie_core import ref_library
     from selfie_core.weather import fetch_daily_mean, parse_daily_mean
 
@@ -88,6 +88,14 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)
         self.conf = config or {}
+        self._photo_context = None
+        mode = self.conf.get("context_mode", "关闭")
+        if mode in (context_photo.PRIVATE, context_photo.ALL):
+            try:
+                tool = context_photo.make_tool(self._context_photo)
+                self._photo_context = context_photo.PhotoContext(mode, tool)
+            except (ImportError, TypeError, ValueError):
+                logger.warning("[selfie] Photo tool unavailable, using keyword mode", exc_info=True)
         # A running instance has one identity snapshot; reload to switch identities.
         self._active_profile = self._profile()
         # 数据目录只用 AstrBot 的标准插件数据目录：可迁移、可审计，不做 cwd 回退
@@ -210,7 +218,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         except Exception:
             pass
         text = str(error or "")
-        if text == "线稿参考特写需要支持至少两张参考图的生图站，请检查主站或副站的参考图张数设置":
+        if text == "线稿参考特写需要配置可用的生图主站或副站":
             return text
         if text == "线稿参考特写不存在，请刷新线稿列表后重试":
             return text
@@ -1085,6 +1093,15 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             if got:
                 return got
         return self._detect_costume_regex(text)
+
+    async def _photo_costume(self, text, refuse, choice):
+        if choice is None:
+            return await self._detect_costume(text, llm=not refuse)
+        if not choice.outfit:
+            return None
+        # The chat turn has already resolved the name. No second classifier.
+        name = choice.outfit
+        return self._detect_costume_regex("穿" + name) or {"name": name, "desc": name}
 
     def _costume_confirm_text(self, costume: dict) -> str:
         """「我去找一件xxx衣服，你要的是这个对吧」——换装确认语。
@@ -3237,26 +3254,41 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             ref, face, single = refs
             gen_refs = {"ref": ref, "face_ref": face, "single_ref": single,
                         "head_only": self._restyle_head_only(scene, style, look)}
-        # 两图站点给身份留一个槽位，另一个槽位必须留给线稿
+        # Resolve character/outfit slots independently of the pose. A combined
+        # portrait is one slot, a separate face and outfit are two.
         main = tuple(gen_refs.get("main_refs") or ())
         backup = tuple(gen_refs.get("backup_refs") or ())
-        # 身份必须优先使用清晰面部图，不能让全身图的小脸挤掉专门的面部参考
         face = gen_refs.get("face_ref") or ""
         if refs is None or any(refs):
             head = self._head_only_refs(scene, style)
             face = (self._ref_sleep_face_image() if self._bare_face_ref_active(scene, style)
                     else face or (head[0] if head else ""))
-        primary = face or next((x for x in main if x), "") or gen_refs.get("ref") \
-            or gen_refs.get("single_ref") or ""
-        secondary_site = primary
-        # 三图站点还能带上衣服图，传输层按容量截取，但面部和线稿永远保留
-        outfit_main = next((x for x in main if x and x != primary), "") or gen_refs.get("ref") or ""
-        outfit_backup = next((x for x in backup if x and x != primary), "") or gen_refs.get("single_ref") or outfit_main
-        main_images = tuple(dict.fromkeys(x for x in (primary, outfit_main) if x))
-        backup_images = tuple(dict.fromkeys(x for x in (primary, outfit_backup) if x))
+        body = gen_refs.get("ref") or next((x for x in main if x and x != face), "")
+        primary = face or body or gen_refs.get("single_ref") or ""
         if not primary:
             raise ValueError("还没有可用的参考图：请打开插件页「自拍工作台 → 参考图」，上传并填好主站 / 副站参考图，再回来拍照")
-        prompt_refs = (primary, None, secondary_site)
+        main_images = tuple(dict.fromkeys(x for x in (primary, body) if x))
+        backup_images = main_images
+        selected = look.get("ref_selection") if refs is None else None
+        if selected:
+            selected["sketch"] = cue.get("sketch_id")
+            selected["sketch_identity"] = os.path.basename(primary)
+        # Never replace a selected coat with the default outfit on failover.
+        # A forced bare face must also survive a retry on another site.
+        if not gen_refs.get("head_only") and primary != self._ref_sleep_face_image():
+            if refs is not None and body:
+                backup_images = self._ref_library().sketch_backup_refs(body) or main_images
+            elif refs is None and backup and not self._ref_library().follows_main():
+                if selected:
+                    ids = selected.get("images") or {}
+                    pair = dict(zip(("backup1", "backup2"), backup))
+                    if ids.get("backup1") != os.path.splitext(os.path.basename(pair["backup1"]))[0]:
+                        backup = ()
+                    elif len(backup) > 1 and ids.get("backup2") != os.path.splitext(os.path.basename(pair["backup2"]))[0]:
+                        backup = backup[:1]
+                if backup:
+                    backup_images = tuple(dict.fromkeys(reversed(backup)))
+        prompt_refs = (primary, None, backup_images[0])
         face_lock = (
             "脸部硬性约束（最高优先级）：参考图1是唯一的本人面部身份参考，最终人物的脸必须与"
             "参考图1一比一一致，是同一张脸的一比一复刻，眼睛形状与大小、眼距、鼻梁与鼻翼、"
@@ -3273,10 +3305,15 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         # 在场景适配之后追加硬约束，防止适配模型抹掉动作图分工
         if primary == self._ref_sleep_face_image():
             prompt += "\n身份参考图是卸妆后的素颜，不要添加眼影、眼线、腮红或口红，保持自然皮肤质感"
+        identity_role = (
+            "参考图1确定本人面部身份和发型，衣服严格按上文的换装描述。"
+            if look.get("restyle") or gen_refs.get("head_only") else
+            "参考图1确定本人面部身份和发型。有参考图3时，服装只看参考图3，不采用它的脸；"
+            "只有两张图时，整套穿搭看参考图1。除明确要求的调整外，保持衣物颜色、长度、版型、层次和配饰。"
+        )
         prompt += (
             "\n以下线稿动作要求优先于上文通用特写构图与姿势要求，构图和姿势不冲突地以线稿为准"
-            "\n参考图分工：参考图1只确定本人面部身份和发型；服装按上面的服装要求，"
-            "若收到参考图3则它仅提供服装信息，不能改变参考图1的脸；参考图2是动作白描线稿，"
+            f"\n参考图分工：{identity_role}参考图2是动作白描线稿，"
             "仅作为动作示意图，不是最终画风参考；"
             "严格按照参考图2中人体模型的动作、身体朝向、四肢位置、支撑接触关系、镜头俯仰角度、"
             "机位、透视及特写裁切摆姿势，不要改成其它动作或默认自拍姿势"
@@ -3514,6 +3551,8 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
                 "ahash": hashes.get("ahash"),
                 "visual": str(visual or ""),
             }
+            if look.get("ref_selection"):
+                entry["ref_selection"] = dict(look["ref_selection"])
             log = self.state.get("selfies")
             if not isinstance(log, list):
                 log = []
@@ -4012,6 +4051,12 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
           平时不常驻，免得每轮塞一段背景拖慢回答
         - 其它时候仍然只注入照片记忆（她发过哪些照片、照片里有什么）
         """
+        ctx = getattr(self, "_photo_context", None)
+        if ctx:
+            try:
+                ctx.attach(event, req, self.context.persona_manager)
+            except Exception:
+                logger.warning("[selfie] Could not attach photo tool", exc_info=True)
         self._remember_livingmemory_target(event)
         try:
             query = self._life_query_kind(self._clean_text(event))
@@ -4698,7 +4743,8 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             str(getattr(self, "data_dir", "") or self.plugin_dir), "reference_images"))
         library = getattr(self, "_ref_store", None)
         if library is None or os.path.abspath(str(getattr(library, "root", ""))) != root:
-            library = self._ref_store = ref_library.ReferenceLibrary(root)
+            library = self._ref_store = ref_library.ReferenceLibrary(
+                root, config_getter=getattr(self, "_cfg", None))
         return library
 
     def _ref_rolls_today(self) -> dict:
@@ -4798,8 +4844,12 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             picked = {}
             rows = library.condition_rows() if configured else []
             if configured and not bare_face:
+                today = self._ref_today()
+                outfit_day = today
+                if any(row.get("variants") for row in rows) and self._world_localtime().tm_hour < 7:
+                    outfit_day = self._yesterday_ref_date() or today
                 picked = ref_library.resolve_conditions(
-                    rows, today=self._ref_today(),
+                    rows, today=today, outfit_day=outfit_day,
                     mean=self._ref_day_record().get("mean"), rolls=self._ref_rolls_today())
             elif rows:
                 logger.debug("[selfie] 夜间睡觉房间：条件参考图这晚不换，脸部按素颜三视图拍")
@@ -4856,6 +4906,9 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             elif condition_path("main2"):
                 plan["condition"] = picked.get("main2")
                 plan["condition_slot"] = "main2"
+        # Share the final selection, including partial rules, restyling and bare faces.
+        if library.follows_main():
+            plan["backup"] = plan["main"]
         plan["ref"] = plan["main"][0] or None
         plan["face_ref"] = plan["main"][1] or None
         plan["single_ref"] = plan["backup"][0] or None
@@ -4873,6 +4926,28 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
                          look: dict | None = None) -> dict:
         """给 ``_generate`` 的参考图关键字参数（按站点显式给图时多传 main/backup）。"""
         plan = self._ref_plan(scene, style, look)
+        # Bind clothing instructions to the selected image, not the schedule label.
+        if (plan.get("condition_slot") == "main1" and isinstance(look, dict)
+                and look.get("ref_outfit") and not look.get("restyle")):
+            chosen = plan["condition"]
+            image_id = chosen["image_id"]
+            meta = self._ref_library().document()["images"].get(image_id) or {}
+            label = str(meta.get("label") or meta.get("costume") or "").strip()[:40]
+            clothing = str(meta.get("costume") or label).strip()[:40]
+            name = " / ".join(dict.fromkeys(x for x in (label, clothing) if x))
+            if name:
+                look["name"] = clothing
+                look["ref_outfit_text"] = (
+                    f"「{name}」整套穿搭，严格保留服装参考图中的衣物层次、款式、颜色和配饰，"
+                    "不要根据姿势或头饰自行设计另一套衣服"
+                )
+                if meta.get("outer") and not look.get("coat_off"):
+                    look["ref_outfit_text"] += "，保留图中穿好的外套"
+            look["ref_selection"] = {
+                "rule": chosen.get("id"), "type": chosen.get("type"),
+                "mean": self._ref_day_record().get("mean"),
+                "images": dict(chosen.get("images") or {}),
+            }
         refs = {
             "ref": plan.get("ref"), "face_ref": plan.get("face_ref"),
             "single_ref": plan.get("single_ref"), "head_only": bool(plan.get("head_only")),
@@ -5585,6 +5660,14 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
                 event.stop_event()
                 return
 
+            ctx = self._photo_context
+            if ctx and ctx.in_scope(event) and not ADMIN_MODE_PAT.search(text):
+                name = self._profile().name
+                if not ctx.addressed(event, text, name):
+                    return
+                if ctx.defer(event, text, name, self._detect_style_pref(text)):
+                    return
+
             # 0.04) 随机东方 cos：只从东方角色池抽
             if RANDOM_TOUHOU_COS_PAT.search(text) and COS_KEYWORD_PAT.search(text):
                 if await self._handle_random_cos_request(
@@ -5661,98 +5744,8 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
                     event.stop_event()
                 return
 
-            # 管理员模式：自拍也认「admin自拍。女仆装」——任意时间可换装 / cos
-            admin_mode = bool(is_admin and ADMIN_MODE_PAT.search(text))
-            if admin_mode:
-                text = ADMIN_MODE_PAT.sub("", text, count=1).strip(" ，,。;；")
-                logger.info(f"[selfie] 管理员模式（自拍）：忽略换装/ cos 时段限制，文本={text[:40]}")
-
-            wants_selfie = bool(self._selfie_match(text))
-            cos_selfie = self._is_cos_selfie(text)
-            if not wants_selfie:
-                return
-            if not (admin_mode or self._can_trigger(event, text)):
-                return
-            if self._generating:
-                await event.send(MessageChain([Plain("等我拍完这张嘛～")]))
+            if await self._handle_selfie_request(event, text, sender, is_admin):
                 event.stop_event()
-                return
-            if not is_admin:
-                if self._quota_left(sender) <= 0:
-                    await event.send(
-                        MessageChain([
-                            Plain(f"今天已经拍够{self._daily_limit()}张啦，明天再给你看～")
-                        ])
-                    )
-                    event.stop_event()
-                    return
-                # cosplay 是明确点单，不掷「想不想拍」的骰子；普通自拍保留概率
-                if not cos_selfie:
-                    try:
-                        prob = float(self._cfg("selfie_probability", DEFAULT_PROB))
-                    except Exception:
-                        prob = DEFAULT_PROB
-                    if self.rng.random() > prob:
-                        await event.send(
-                            MessageChain([Plain("现在不太想拍嘛，等会儿再给你看～")])
-                        )
-                        event.stop_event()
-                        return
-
-            # 换衣门控要用当前场景：家里/住宿任意时段可换，其它地点不行（旧实例保持原规则）
-            scene = await self._get_scene()
-
-            # 1) cosplay：先搜角色图 -> 发图确认 -> 确认后才生成
-            if cos_selfie:
-                if not bool(self._cfg("cos_enabled", True)):
-                    await event.send(MessageChain([Plain("cosplay 我先关掉啦，先穿点别的？")]))
-                    event.stop_event()
-                    return
-                cos_slot = self._time_slot(int(self.clock.strftime("%H")))
-                cos_refuse = "" if admin_mode else self._cos_refusal(cos_slot, scene)
-                if cos_refuse:
-                    await event.send(MessageChain([Plain(cos_refuse)]))
-                    logger.info(f"[selfie] 拒绝 cos 点单（地点={scene.get('type')}，时段={cos_slot}）")
-                    event.stop_event()
-                    return
-                cos_name = self._detect_cos(text)
-                if not cos_name:
-                    await event.send(MessageChain([
-                        Plain("好呀，你想让我 cos 谁呀？说个名字就行（日文名、英文名也可以）～")
-                    ]))
-                    event.stop_event()
-                    return
-                self._generating = True
-                self._spawn_task(self._start_cos_request(event, sender, cos_name))
-                event.stop_event()
-                return
-
-            # 2) 「点菜」换装：能换衣的地点（家/住宿）任意时段可换；换不了就明确婉拒
-            style_override = self._detect_style_request(text)
-            # 「摘掉帽子 / 脱掉外套」只有主人（管理员）说了才生效
-            removal = self._detect_removal(text) if is_admin else {}
-            # 先按场景判能不能换装；换不了就只用正则判「有没有在点衣服」，
-            # 不为了一条注定要婉拒的消息去等模型
-            slot = self._time_slot(int(self.clock.strftime("%H")))
-            refuse = "" if admin_mode else self._costume_refusal(slot, scene)
-            costume = await self._detect_costume(text, llm=not refuse)
-            if costume:
-                if refuse:
-                    await event.send(MessageChain([Plain(refuse)]))
-                    logger.info(f"[selfie] 拒绝换装点单（地点={scene.get('type')}，时段={slot}）：{costume.get('name')}")
-                    event.stop_event()
-                    return
-            # 她的白天活动自己安排，不接受「去 xx 拍」这种点单（会在接单话里婉拒）
-            scene_req = self._detect_scene_request(text)
-            # 风格优先级：本句点名 > 该用户的长期偏好 > 配置默认（真人）
-            eff_style = style_override or self._user_style(sender)
-            await self._send_ack(event, style_override, removal, costume, scene_req)
-            self._generating = True
-            self._spawn_task(
-                self._do_selfie(event, is_admin, eff_style, removal, sender, costume,
-                                force_costume=admin_mode)
-            )
-            event.stop_event()
         except WorldNotReady:
             # 还没设定家城市：明确让主人去工作台配置，不静默、也不编造场景。
             try:
@@ -5762,6 +5755,145 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             event.stop_event()
         except Exception as e:
             logger.warning(f"[selfie] 处理自拍请求失败: {e}")
+
+    async def _context_photo(self, event, **args):
+        """Only the user-facing photo handlers are callable from the chat model."""
+        ctx = self._photo_context
+        text = ctx.claim(event) if ctx else None
+        if not text or event.get_platform_name() != "aiocqhttp":
+            return
+        choice = context_photo.parse_choice(args)
+        if not choice or (choice.action and choice.action not in self._interact_triggers()):
+            await event.send(MessageChain([Plain("你想看什么样的照片？再说具体一点吧。")]))
+            return
+        if ADMIN_MODE_PAT.search(text) or not ctx.addressed(event, text, self._profile().name):
+            return
+        sender = str(event.get_sender_id())
+        try:
+            async with self._request_admission_lock:
+                if event.is_stopped():
+                    return
+                logger.info("[selfie] Context photo request: %s", choice.kind)
+                handled = await self._route_context_photo(
+                    event, text, sender, sender in self._admins(), choice,
+                )
+                if not handled:
+                    await event.send(MessageChain([Plain("这类照片现在拍不了，换一种吧。")]))
+        except WorldNotReady:
+            await event.send(MessageChain([Plain(WorldNotReady.message)]))
+        except Exception:
+            logger.exception("[selfie] Context photo failed")
+            await event.send(MessageChain([Plain("这次没拍成，稍后再试试吧。")]))
+
+    async def _route_context_photo(self, event, text, sender, is_admin, choice):
+        if choice.cos in context_photo.RANDOM_COS:
+            pools = {
+                "随机": POPULAR_COS_CHARACTERS, "随机东方": TOUHOU_COS_CHARACTERS,
+                "随机原神": GENSHIN_COS_CHARACTERS, "随机鸣潮": WUTHERING_COS_CHARACTERS,
+                "随机皮套人": VTUBER_COS_CHARACTERS,
+            }
+            return await self._handle_random_cos_request(
+                event, text, sender, is_admin, pools[choice.cos],
+            )
+        if choice.outfit == "随机":
+            return await self._handle_random_costume_request(
+                event, text, sender, is_admin, choice.kind, choice=choice,
+            )
+        # Random outfits, changing location and cos need facts from the plugin
+        # before it can promise anything. Ordinary photos can reuse the chat reply.
+        if not choice.cos and not choice.outfit and not self._detect_scene_request(text):
+            self._photo_context.save_reply(event, choice.reply)
+        handler = {
+            "selfie": self._handle_selfie_request,
+            "closeup": self._handle_closeup_request,
+            "interact": self._handle_interact_request,
+        }[choice.kind]
+        return await handler(event, text, sender, is_admin, choice=choice)
+
+    async def _handle_selfie_request(self, event, text, sender, is_admin, *, choice=None):
+        # 管理员模式：自拍也认「admin自拍。女仆装」——任意时间可换装 / cos
+        admin_mode = bool(is_admin and ADMIN_MODE_PAT.search(text))
+        if admin_mode:
+            text = ADMIN_MODE_PAT.sub("", text, count=1).strip(" ，,。;；")
+            logger.info(f"[selfie] 管理员模式（自拍）：忽略换装/ cos 时段限制，文本={text[:40]}")
+
+        if not choice and not self._selfie_match(text):
+            return False
+        cos_selfie = bool(choice.cos) if choice else self._is_cos_selfie(text)
+        if not (admin_mode or self._can_trigger(event, text)):
+            return False
+        if self._generating:
+            await event.send(MessageChain([Plain("等我拍完这张嘛～")]))
+            return True
+        if not is_admin:
+            if self._quota_left(sender) <= 0:
+                await event.send(
+                    MessageChain([
+                        Plain(f"今天已经拍够{self._daily_limit()}张啦，明天再给你看～")
+                    ])
+                )
+                return True
+            # cosplay 是明确点单，不掷「想不想拍」的骰子；普通自拍保留概率
+            if not cos_selfie:
+                try:
+                    prob = float(self._cfg("selfie_probability", DEFAULT_PROB))
+                except Exception:
+                    prob = DEFAULT_PROB
+                if self.rng.random() > prob:
+                    await event.send(
+                        MessageChain([Plain("现在不太想拍嘛，等会儿再给你看～")])
+                    )
+                    return True
+
+        # 换衣门控要用当前场景：家里/住宿任意时段可换，其它地点不行（旧实例保持原规则）
+        scene = await self._get_scene()
+
+        # 1) cosplay：先搜角色图 -> 发图确认 -> 确认后才生成
+        if cos_selfie:
+            if not bool(self._cfg("cos_enabled", True)):
+                await event.send(MessageChain([Plain("cosplay 我先关掉啦，先穿点别的？")]))
+                return True
+            cos_slot = self._time_slot(int(self.clock.strftime("%H")))
+            cos_refuse = "" if admin_mode else self._cos_refusal(cos_slot, scene)
+            if cos_refuse:
+                await event.send(MessageChain([Plain(cos_refuse)]))
+                logger.info(f"[selfie] 拒绝 cos 点单（地点={scene.get('type')}，时段={cos_slot}）")
+                return True
+            cos_name = choice.cos if choice else self._detect_cos(text)
+            if not cos_name:
+                await event.send(MessageChain([
+                    Plain("好呀，你想让我 cos 谁呀？说个名字就行（日文名、英文名也可以）～")
+                ]))
+                return True
+            self._generating = True
+            self._spawn_task(self._start_cos_request(event, sender, cos_name))
+            return True
+
+        # 2) 「点菜」换装：能换衣的地点（家/住宿）任意时段可换；换不了就明确婉拒
+        style_override = choice.style if choice else self._detect_style_request(text)
+        # 「摘掉帽子 / 脱掉外套」只有主人（管理员）说了才生效
+        removal = self._detect_removal(text) if is_admin else {}
+        # 先按场景判能不能换装；换不了就只用正则判「有没有在点衣服」，
+        # 不为了一条注定要婉拒的消息去等模型
+        slot = self._time_slot(int(self.clock.strftime("%H")))
+        refuse = "" if admin_mode else self._costume_refusal(slot, scene)
+        costume = await self._photo_costume(text, refuse, choice)
+        if costume:
+            if refuse:
+                await event.send(MessageChain([Plain(refuse)]))
+                logger.info(f"[selfie] 拒绝换装点单（地点={scene.get('type')}，时段={slot}）：{costume.get('name')}")
+                return True
+        # 她的白天活动自己安排，不接受「去 xx 拍」这种点单（会在接单话里婉拒）
+        scene_req = self._detect_scene_request(text)
+        # 风格优先级：本句点名 > 该用户的长期偏好 > 配置默认（真人）
+        eff_style = style_override or self._user_style(sender)
+        await self._send_ack(event, style_override, removal, costume, scene_req)
+        self._generating = True
+        self._spawn_task(
+            self._do_selfie(event, is_admin, eff_style, removal, sender, costume,
+                            force_costume=admin_mode)
+        )
+        return True
 
     RANDOM_COSTUME_LABELS = {
         "selfie": "随机衣服自拍",
@@ -5791,7 +5923,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
 
     async def _handle_random_costume_request(self, event: AstrMessageEvent, text: str,
                                              sender: str, is_admin: bool,
-                                             mode: str) -> bool:
+                                             mode: str, *, choice=None) -> bool:
         """随机衣服：探测衣柜条目数 -> roll 一套衣服 -> roll 对应提示词 -> 出图。
 
         mode 决定拍哪一种：selfie 普通自拍 / closeup 特写 / interact 随机互动。
@@ -5841,7 +5973,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         costume = {"name": name, "desc": desc}
 
         # 3) 先确定本次画风，玩偶随机池不混入固定真人的线稿
-        style_override = self._detect_style_request(text)
+        style_override = choice.style if choice else self._detect_style_request(text)
         eff_style = style_override or self._user_style(sender)
         removal = self._detect_removal(text) if is_admin else {}
 
@@ -5943,7 +6075,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         return self.rng.choice(fresh or actions)
 
     async def _handle_closeup_request(self, event: AstrMessageEvent, text: str,
-                                      sender: str, is_admin: bool) -> bool:
+                                      sender: str, is_admin: bool, *, choice=None) -> bool:
         """处理「特写」点单。返回 True 表示这条消息已经被她接下（调用方 stop_event）。
 
         规则：
@@ -5979,7 +6111,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             ]))
             return True
 
-        style_override = self._detect_style_request(text)
+        style_override = choice.style if choice else self._detect_style_request(text)
         # 「摘掉帽子 / 脱掉外套」只有主人（管理员）说了才生效，这点和自拍一致
         removal = self._detect_removal(text) if is_admin else {}
         explicit = False
@@ -5989,14 +6121,15 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         pm = bool(CLOSEUP_PM_PAT.search(text))
 
         # 1) 特写 + cos：只有能换衣的地点（家里/住宿）才进 cosplay 流程
-        if COS_KEYWORD_PAT.search(text):
+        cos_requested = bool(choice.cos) if choice else COS_KEYWORD_PAT.search(text)
+        if cos_requested:
             explicit = True
             if not bool(self._cfg("cos_enabled", True)):
                 await event.send(MessageChain([
                     Plain("cosplay 我先关掉啦，先拍张普通的特写？")
                 ]))
             else:
-                cos_name = self._detect_cos(text)
+                cos_name = choice.cos if choice else self._detect_cos(text)
                 cos_refuse = "" if admin_mode else self._cos_refusal(slot, scene)
                 if cos_refuse:
                     await event.send(MessageChain([Plain(cos_refuse)]))
@@ -6019,9 +6152,9 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         # 2) 特写 + 换装：能换衣的地点（家里/住宿）任意时段可换；其它地点婉拒后照常拍
         costume = None
         refuse = "" if admin_mode else self._costume_refusal(slot, scene)
-        if not COS_KEYWORD_PAT.search(text):
+        if not cos_requested:
             # 换不了的地方只用正则判有没有在点衣服，别为一条注定婉拒的消息等模型
-            costume = await self._detect_costume(text, llm=not refuse)
+            costume = await self._photo_costume(text, refuse, choice)
         if costume:
             explicit = True
             if refuse:
@@ -6063,7 +6196,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         elif self._natural_chat_enabled():
             ack = await self._natural_ack(
                 event,
-                action_line="拍一张近距离特写（镜头外相机视角）",
+                action_line="准备拍一张特写",
                 fallback_pool=list(CLOSEUP_ACK_FALLBACK),
             )
         else:
@@ -6080,7 +6213,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
     # 互动模块：摸摸 / 捏捏 / 戳戳 / 揉揉 / 拍拍（提示词在 interaction.txt）
     # ------------------------------------------------------------------
     async def _handle_interact_request(self, event: AstrMessageEvent, text: str,
-                                       sender: str, is_admin: bool) -> bool:
+                                       sender: str, is_admin: bool, *, choice=None) -> bool:
         """处理带互动触发词的语句。返回 True 表示这条消息已经被她接下。
 
         规则：
@@ -6097,12 +6230,15 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         admin_mode = bool(is_admin and ADMIN_MODE_PAT.search(text))
         if not (admin_mode or self._can_trigger(event, text)):
             return False
-        m = self._interaction_match(text)
-        if not m and admin_mode:
-            m = INTERACT_ADMIN_PAT.search(text)
-        if not m:
-            return False
-        action = m.group(1)
+        if choice:
+            action = choice.action
+        else:
+            m = self._interaction_match(text)
+            if not m and admin_mode:
+                m = INTERACT_ADMIN_PAT.search(text)
+            if not m:
+                return False
+            action = m.group(1)
         slot = self._time_slot(int(self.clock.strftime("%H")))
 
         forced_id = None
@@ -6124,7 +6260,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
 
         # 句子里同时点了「特写 / 自拍」、而库里又没有这个互动词时，让后面的流程接手，
         # 不要因为一个互动词把明确点单的特写/自拍抢掉（有对应互动提示词时仍以互动为先）。
-        if not forced_id and not self._interact_has_prompt(action) and (
+        if not choice and not forced_id and not self._interact_has_prompt(action) and (
                 CLOSEUP_PAT.search(text) or self._selfie_match(text)):
             return False
 
@@ -6153,20 +6289,21 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
                 )
                 return True
 
-        style_override = self._detect_style_request(text)
+        style_override = choice.style if choice else self._detect_style_request(text)
         # 「摘掉帽子 / 脱掉外套」只有主人（管理员）说了才生效，和自拍/特写一致
         removal = self._detect_removal(text) if is_admin else {}
         # 换衣门控要用当前场景：家里/住宿任意时段可换，其它地点不行（旧实例保持原规则）
         scene = await self._get_scene()
 
         # 1) 互动 + cos：只有能换衣的地点（家里/住宿）才进 cosplay 流程
-        if COS_KEYWORD_PAT.search(text):
+        cos_requested = bool(choice.cos) if choice else COS_KEYWORD_PAT.search(text)
+        if cos_requested:
             if not bool(self._cfg("cos_enabled", True)):
                 await event.send(MessageChain([
                     Plain("cosplay 我先关掉啦，先拍张普通的互动？")
                 ]))
             else:
-                cos_name = self._detect_cos(text)
+                cos_name = choice.cos if choice else self._detect_cos(text)
                 cos_refuse = "" if admin_mode else self._cos_refusal(slot, scene)
                 if cos_refuse:
                     await event.send(MessageChain([Plain(cos_refuse)]))
@@ -6189,8 +6326,8 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         # 2) 互动 + 换装：能换衣的地点（家里/住宿）任意时段可换，其它地点婉拒后照常拍
         costume = None
         refuse = "" if admin_mode else self._costume_refusal(slot, scene)
-        if not COS_KEYWORD_PAT.search(text):
-            costume = await self._detect_costume(text, llm=not refuse)
+        if not cos_requested:
+            costume = await self._photo_costume(text, refuse, choice)
         if costume and refuse:
             await event.send(MessageChain([Plain(refuse)]))
             logger.info(f"[selfie] 拒绝互动换装（地点={scene.get('type')}，时段={slot}）：{costume.get('name')}")
@@ -6237,7 +6374,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         STYLE_DOLL: ["好呀，这就拍张玩偶版的", "等我摆好小玩偶给你拍", "这就拍张毛绒公仔给你"],
     }
     ACK_FALLBACK_DEFAULT = [
-        "马上拍给你", "等我摆个姿势", "好呀，我这就拍", "等我整理一下头发", "收到，来自拍一张",
+        "等下啊", "行，我找个角度", "好啊", "我先理一下头发", "那就随手拍一张", "给我几秒",
     ]
 
     SCENE_ACK_FALLBACK = [
@@ -6284,7 +6421,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
 
     async def _persona_prompt(self, event=None,
                               conversation_persona: str | None = None) -> str:
-        """当前人格设定：优先 AstrBot 人格，自定义原创角色再补上角色设定。"""
+        """优先使用当前会话的 AstrBot 人格，保留末尾的示例和边界。"""
         persona = ""
         manager = getattr(self.context, "persona_manager", None)
         umo = str(getattr(event, "unified_msg_origin", "") or "")
@@ -6309,17 +6446,19 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
                 "你是这个账号里的角色本人，用第一人称说话，"
                 "自然、口语、简短，像真人聊天，不油腻。"
             )
-        return persona[:1200]
+        # Long personas often keep their speech examples and boundaries at the end.
+        return persona if len(persona) <= 12000 else persona[:8000] + "\n…\n" + persona[-4000:]
 
     async def _llm_text(self, system_prompt: str, prompt: str, *,
-                        timeout: float = 15, retries: int = 1) -> str:
+                        timeout: float = 15, retries: int = 1, umo: str = "") -> str:
         """问一次对话大模型；没配、超时、报错都返回空串，由调用方兜底。
 
         对话模型在高负载时十几秒不回是常事（用户遇到过 TimeoutError 直接掉到
         兜底文案），所以超时/临时报错后用更长的时限再试一次，两次都失败才兜底。
         """
         try:
-            provider = self.context.get_using_provider()
+            provider = (self.context.get_using_provider(umo) if umo
+                        else self.context.get_using_provider())
         except Exception:
             provider = None
         if provider is None:
@@ -6355,10 +6494,29 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         pool = fallback_pool or self.ACK_FALLBACK.get(
             style_override, self.ACK_FALLBACK_DEFAULT
         )
+        umo = str(getattr(event, "unified_msg_origin", "") or "")
+        sender = str(getattr(event, "get_sender_id", lambda: "")())
+        scope = (umo, sender)
+        recent = self._recent_ack_lines(scope)
+
+        def finish(text=""):
+            if not text:
+                keys = [dialogue.ack_key(line) for line in recent]
+                choices = [line for line in pool if dialogue.ack_key(line) not in keys]
+                if not choices:
+                    choices = [line for line in pool if dialogue.ack_key(line) not in keys[-1:]]
+                text = self.rng.choice(choices or pool)
+            reply = dialogue.finalize_reply(text, kacha=self._shutter_mark_enabled())
+            self._remember_ack(reply, scope)
+            return reply
+
         if not bool(self._cfg("ack_llm", True)):
-            return dialogue.finalize_reply(
-                self.rng.choice(pool), kacha=self._shutter_mark_enabled()
-            )
+            return finish()
+        ctx = getattr(self, "_photo_context", None)
+        if ctx and event:
+            reply = ctx.take_reply(event)
+            if reply:
+                return finish(dialogue.usable_ack(reply, recent=recent))
         history, conversation_persona = await self._conversation_snapshot(event)
         try:
             scene = await self._get_scene()
@@ -6367,13 +6525,12 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         hints = []
         if scene_req:
             hints.append(
-                "对方想让你换个地方拍，你要婉拒：说清楚今天去哪儿是你自己安排的，"
-                "然后就按你现在的地方拍。"
+                "这次只能在原地拍，别答应换地点。"
             )
         if costume:
             hints.append(
                 f"对方点名叫你换装成「{costume.get('name') or '那套衣服'}」，"
-                "你要先答应去翻衣柜换，不要直接说已经拍好。"
+                "提到这套衣服的名字便于确认，还没换好。"
             )
         if removal and removal.get("hat_off"):
             hints.append("对方还让你把帽子摘掉，可以顺口答应。")
@@ -6393,33 +6550,23 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             detail="".join([detail] + hints),
             history=history,
             mark=self._shutter_mark_enabled(),
-            recent=self._recent_ack_lines(),
+            recent=recent,
         )
-        text = dialogue.usable_ack(await self._llm_text(system, prompt),
-                                   recent=self._recent_ack_lines())
-        if text:
-            reply = dialogue.finalize_reply(text, kacha=self._shutter_mark_enabled())
-            self._remember_ack(reply)
-            return reply
-        return dialogue.finalize_reply(
-            self.rng.choice(pool), kacha=self._shutter_mark_enabled()
-        )
+        text = await self._llm_text(system, prompt, umo=umo)
+        return finish(dialogue.usable_ack(text, recent=recent))
 
-    def _recent_ack_lines(self) -> list:
-        """最近几次接单话（只留第一行），用来避免每次都说同一句。"""
-        rows = getattr(self, "_ack_history", None)
-        return list(rows) if isinstance(rows, list) else []
+    def _recent_ack_lines(self, scope) -> list:
+        """Keep private chats and different senders in a group separate."""
+        return list(getattr(self, "_ack_history", {}).get(scope, ()))
 
-    def _remember_ack(self, text: str) -> None:
-        first = str(text or "").split("\n")[0].strip()
-        if not first:
+    def _remember_ack(self, text: str, scope) -> None:
+        if not text:
             return
-        rows = getattr(self, "_ack_history", None)
-        if not isinstance(rows, list):
-            rows = []
-        rows.append(first[:40])
-        self._ack_history = rows[-8:]
-
+        history = self.__dict__.setdefault("_ack_history", {})
+        rows = history.pop(scope, [])
+        history[scope] = (rows + [text[:90]])[-6:]
+        if len(history) > 128:
+            history.pop(next(iter(history)))
 
     async def _ack_text(self, event: AstrMessageEvent, style_override: str | None,
                         removal: dict | None = None,
@@ -6427,7 +6574,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
                         scene_req: bool = False) -> str:
         """接单话。拟人模式：正常回应 + 第一句（咔嚓）；关掉则旧短句 + 🤳。"""
         if self._natural_chat_enabled():
-            action_line = "拍一张自拍（手机前置摄像头、第一人称视角）"
+            action_line = "准备自拍"
             fallback_pool = self.ACK_FALLBACK.get(style_override, self.ACK_FALLBACK_DEFAULT)
             if costume:
                 action_line = (
@@ -6570,7 +6717,8 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             weather_line=weather_line,
         )
         return dialogue.usable_caption(
-            await self._llm_text(system, prompt, timeout=12, retries=0)
+            await self._llm_text(system, prompt, timeout=12, retries=0,
+                                 umo=str(getattr(event, "unified_msg_origin", "") or ""))
         )
 
     async def _deliver_photo(self, event, img: bytes, *, scene: dict, look: dict,
@@ -6815,10 +6963,11 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         model = str(self._cfg("qzone_model", DEFAULT_QZONE_MODEL))
         await self._ensure_ref_day(scene)
         look = self._resolve_look(scene)
+        gen_refs = self._generation_refs(scene, None, look)
         img = await self._generate(
             self._selfie_prompt(scene, model, None, look),
             model, None, look.get("negative_extra"),
-            **self._generation_refs(scene, None, look),
+            **gen_refs,
         )
         post = None
         # qzone 的 Post.images 声明为 list[str]，直接传 PNG bytes 会过不了

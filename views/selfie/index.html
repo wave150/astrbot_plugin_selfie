@@ -323,6 +323,16 @@
   .ref-cond-explain { padding: 10px 12px; margin-bottom: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--accent-weak); font-size: 12.5px; line-height: 1.65; }
   .ref-cond-list { display: flex; flex-direction: column; gap: 10px; }
   .ref-cond { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-2); }
+  .ref-outfits { display: grid; gap: 10px; min-width: 0; }
+  .ref-outfit { border: 1px solid var(--border); border-radius: 10px; padding: 10px; min-width: 0; }
+  .ref-outfit .ref-cond-site { border: 0; padding: 0; }
+  .ref-outfit .ref-cond-site-slot { min-width: min(100%, 170px); flex: 1; }
+  .ref-outfit .ref-cond-image { min-width: 0; width: 100%; }
+  .ref-outfit .ref-cond-row > strong { margin-right: 6px; }
+  .ref-outfit .ref-outfit-percent { width: 90px; }
+  .ref-outfit .ref-cond-row > button { margin-left: auto; }
+  .ref-outfit-total { margin-left: auto; font-size: 13px; font-variant-numeric: tabular-nums; }
+  .ref-outfit-total.invalid { color: var(--danger, #c13c33); font-weight: 600; }
   .ref-cond-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .ref-cond-row .input { width: auto; }
   .ref-cond-row .ref-cond-image { min-width: 130px; max-width: 190px; }
@@ -567,7 +577,7 @@
 
       <section class="card" id="sketch-card" hidden>
         <div class="card-head"><h2 class="card-title">线稿参考特写</h2><button class="btn btn-ghost" id="sketch-refresh" type="button">刷新线稿</button></div>
-        <p class="card-hint">上传动作白描线稿，显示编号接在文字特写之后，删除前面条目后自动前移，不内置图片<br>线稿只指导动作与机位，最终生成真人照片，仅支持多参考图生图站</p>
+        <p class="card-hint">上传动作白描线稿，显示编号接在文字特写之后，删除前面条目后自动前移，不内置图片<br>线稿单独上传，只指导动作和机位。脸和服装分开时共 3 张，用同套合成图时共 2 张。</p>
         <div class="grid-2">
           <div class="field"><label class="field-label" for="sketch-label">线稿名称</label><input class="input" id="sketch-label" maxlength="40" placeholder="可选，留空自动命名；名称与动态显示号独立" /></div>
           <div class="field"><label class="field-label" for="sketch-file">动作线稿图</label><input class="input file" id="sketch-file" type="file" accept="image/png,image/jpeg,image/webp" /><div class="field-hint">PNG / JPEG / WebP，单张不超过 8MB</div></div>
@@ -829,8 +839,8 @@
 
       <section class="card">
         <h2 class="card-title">真人画风 · 主站参考图</h2>
-        <p class="card-hint">主站参考图决定生图时人物的长相和身体；勾上「生图站支持双参考图」后可以同时用一张全身图和一张头部图，没勾时只用第 1 个槽位</p>
-        <label class="switch"><input type="checkbox" id="ref-main-dual" /> 生图站支持双参考图</label>
+        <p class="card-hint">勾选后分别放全身图和头部图。取消勾选后，第 1 个槽位放合成图。线稿特写会额外上传动作线稿。</p>
+        <label class="switch"><input type="checkbox" id="ref-main-dual" /> 主站分开放全身图和头部图</label>
         <div class="ref-slot-grid" id="ref-main-slots"></div>
         <div class="row-actions">
           <button class="btn btn-primary" id="ref-save-slots" type="button">保存主站/副站设置</button>
@@ -840,10 +850,14 @@
 
       <section class="card">
         <h2 class="card-title">副站参考图</h2>
-        <p class="card-hint">副站是另一条生图通道；只有勾上「启用副站参考图」才会用到这里的图；勾选项改动统一由上面主站卡里的「保存主站/副站设置」保存，上传/更换和清除会立即写入</p>
-        <div class="row-actions" style="margin-top:0">
+        <p class="card-hint">勾选后请点上方「保存主站/副站设置」。上传、更换或清除图片会立即保存。</p>
+        <div id="ref-backup-sync-wrap" hidden>
+          <label class="switch"><input type="checkbox" id="ref-backup-sync" disabled /> 与主站保持一致</label>
+          <p class="card-hint">勾选后，副站沿用主站的参考图和本次选中的穿搭，线稿单独附加。取消勾选可恢复原来的副站选图。保存条件参考图时也会保存此选项。</p>
+        </div>
+        <div id="ref-backup-independent" class="row-actions" style="margin-top:0">
           <label class="switch"><input type="checkbox" id="ref-backup-enabled" /> 启用副站参考图</label>
-          <label class="switch"><input type="checkbox" id="ref-backup-single" /> 副站只有单参考图</label>
+          <label class="switch"><input type="checkbox" id="ref-backup-single" /> 副站用一张合成图（全身和头部）</label>
         </div>
         <div id="ref-backup-wrap" hidden>
           <div class="ref-slot-grid" id="ref-backup-slots"></div>
@@ -878,7 +892,7 @@
 
       <section class="card">
         <h2 class="card-title">条件参考图</h2>
-        <div class="ref-cond-explain">一条条件可以同时设置主站和副站的参考图：主站参考图1 / 2、副站参考图1 / 2 各选一张，选「不替换」的位置保持默认参考图；同一个位置有多条条件同时命中时，按 <strong>日期 &gt; 气温 &gt; 概率 &gt; 默认参考图</strong> 的顺序生效；气温用当天平均气温（每天 7 点查一次；想按降温换整套冬装就自己建一条「当日平均气温低于 x℃」的条件）；概率条件每天早上 7 点判一次，判到就整天沿用这一套；想让它同时出现在生图测试的参考图衣服里，去图片墙点「衣服设置」给它起个名字</div>
+        <div class="ref-cond-explain"><strong>日期 → 气温 → 默认穿搭 → 原始参考图</strong>。同一条件里的穿搭只抽一套，主副站共用结果。比如低于 10℃ 时可设棉衣 50%、大衣 30%、羽绒服 20%。每个位置按优先级匹配，留空或剩余概率继续往下选。同类条件按页面顺序匹配。当天平均气温和穿搭抽签每天早上 7 点更新，日期按日历切换。要在生图测试中手动试穿，请在图片墙用「衣服设置」命名。</div>
         <div class="field-hint" id="ref-cond-empty">先在上面上传参考图，再来加条件</div>
         <div class="ref-cond-list" id="ref-conds"></div>
         <div class="row-actions">
@@ -1161,6 +1175,40 @@
     setTimeout(remove, ms || (kind === "err" ? 10000 : 4200));
   }
 
+  // A drag from a text field to the backdrop can synthesize a click on
+  // their common ancestor (the overlay). Require a complete backdrop tap.
+  function onBackdropClick(overlay, dismiss) {
+    var start = null;
+    var released = false;
+    function reset() {
+      start = null;
+      released = false;
+    }
+    function stayedOnBackdrop(e) {
+      return start && e.pointerId === start.id && e.target === overlay &&
+        Math.abs(e.clientX - start.x) <= 5 && Math.abs(e.clientY - start.y) <= 5;
+    }
+    overlay.addEventListener("pointerdown", function (e) {
+      reset();
+      if (e.target === overlay && e.button === 0 && e.isPrimary) {
+        start = { id: e.pointerId, x: e.clientX, y: e.clientY };
+      }
+    });
+    overlay.addEventListener("pointermove", function (e) {
+      if (start && !stayedOnBackdrop(e)) reset();
+    });
+    overlay.addEventListener("pointercancel", reset);
+    overlay.addEventListener("pointerup", function (e) {
+      released = !!stayedOnBackdrop(e);
+      start = null;
+    });
+    overlay.addEventListener("click", function (e) {
+      var close = released && e.target === overlay;
+      reset();
+      if (close) dismiss();
+    });
+  }
+
   function openModal(opts) {
     opts = opts || {};
     return new Promise(function (resolve) {
@@ -1210,7 +1258,7 @@
         box.setAttribute("tabindex", "-1");
         setTimeout(function () { box.focus(); }, 30);
       }
-      overlay.addEventListener("click", function (e) { if (e.target === overlay) finish(false); });
+      onBackdropClick(overlay, function () { finish(false); });
     });
   }
 
@@ -1473,7 +1521,7 @@
       document.addEventListener("keydown", onKey);
       cancel.addEventListener("click", function () { finish(null); });
       ok.addEventListener("click", function () { finish(collect()); });
-      overlay.addEventListener("click", function (e) { if (e.target === overlay) finish(null); });
+      onBackdropClick(overlay, function () { finish(null); });
       var firstKey = Object.keys(controls)[0];
       setTimeout(function () {
         if (firstKey && controls[firstKey].focus) controls[firstKey].focus();
@@ -3862,7 +3910,7 @@
       if (!sketchRows().length) { var empty = document.createElement("option"); empty.value = ""; empty.textContent = "（还没有线稿，请到添加素材上传）"; closeupSelect.appendChild(empty); }
       closeupSelect.disabled = !sketchRows().length;
       if (sketchRows().some(function (row) { return String(row.id) === previous; })) closeupSelect.value = previous;
-      closeupHint.textContent = "线稿只指导动作与机位，最终生成真人照片，仅支持多参考图生图站";
+      closeupHint.textContent = "线稿单独上传，只指导动作和机位。脸和服装分开时共 3 张，用同套合成图时共 2 张。";
       state.testEventActions = [];
     } else if (state.testActionSource === "meal") {
       fillMaterialSelect($("#t-meal"), state.materials.meal || [], "meal", preserve);
@@ -7043,10 +7091,11 @@
     backup1: "副站参考图1",
     backup2: "副站参考图2"
   };
+  var REF_SHARED_LABELS = {main1: "全身或合成图", main2: "头部图"};
   var REF_TYPES = [
     { type: "date", label: "指定日期范围" },
     { type: "temp", label: "当日平均气温" },
-    { type: "probability", label: "每天概率" }
+    { type: "default", label: "默认穿搭" }
   ];
   var REF_THUMB_CACHE = {};   /* 参考图 id → 缩略图 dataURL，避免每次渲染都请求 */
   var refFilePending = null;  /* 点「上传/更换」时记住这次选文件是给哪个槽位的 */
@@ -7085,7 +7134,7 @@
   function normalizeRefCondition(raw) {
     if (!raw || typeof raw !== "object") return null;
     var type = str(raw.type);
-    if (type !== "date" && type !== "temp" && type !== "probability") type = "temp";
+    if (type !== "date" && type !== "temp" && type !== "default" && type !== "probability") type = "temp";
     var images = {};
     var rawImages = raw.images && typeof raw.images === "object" && !Array.isArray(raw.images)
       ? raw.images : null;
@@ -7129,6 +7178,9 @@
       id: str(raw.id),
       label: str(raw.label),
       images: images,
+      variants: Array.isArray(raw.variants) ? raw.variants.map(function (v) {
+        return { percent: Number(v.percent), images: Object.assign({}, v.images) };
+      }) : [],
       type: type,
       enabled: raw.enabled !== false,
       op: str(raw.op) === "gt" ? "gt" : "lt",
@@ -7198,7 +7250,9 @@
         body: str(mainRaw.body),
         head: str(mainRaw.head)
       },
+      backup_sync_available: raw.backup_sync_available === true,
       backup: {
+        follow_main: raw.backup_sync_available === true && backupRaw.follow_main === true,
         enabled: !!backupRaw.enabled,
         single: backupRaw.single === undefined || backupRaw.single === null ? true : !!backupRaw.single,
         image: str(backupRaw.image),
@@ -7216,16 +7270,18 @@
         backup: normalizeRefTargets(raw.targets, "backup")
       },
       types: types,
-      priority: str(raw.priority) || "日期 > 气温 > 概率 > 默认参考图",
+      priority: str(raw.priority) || "日期 > 气温 > 默认穿搭 > 原始参考图",
       builtin: normalizeRefBuiltin(raw.builtin)
     };
   }
 
   /* 拿写入结果里的 snapshot：save_ref_slots / save_ref_conditions 直接返回 snapshot */
-  function applyRefLibrary(snapshot) {
+  function applyRefLibrary(snapshot, keepConditions) {
     if (!snapshot || typeof snapshot !== "object") return;
+    var previous = state.referenceLibrary;
     state.referenceLibrary = normalizeReferenceLibrary(snapshot);
-    renderRefPanel();
+    renderRefPanel(keepConditions === true && previous &&
+      previous.backup.follow_main === state.referenceLibrary.backup.follow_main);
     /* 图片墙里刚改完衣服名字 / 号码时，测试面板的「参考图衣服」下拉要立刻同步 */
     if (state.loaded && state.materials && Array.isArray(state.materials.costume)) {
       renderTestMaterialSources(true);
@@ -7331,7 +7387,7 @@
     var lib = state.referenceLibrary;
     if (!lib) return false;
     if (str(lib.main.body) || str(lib.main.head)) return true;
-    if (str(lib.backup.image) || str(lib.backup.image2)) return true;
+    if (!lib.backup.follow_main && (str(lib.backup.image) || str(lib.backup.image2))) return true;
     if (lib.suyan && lib.suyan.enabled && str(lib.suyan.image)) return true;
     return Array.isArray(lib.conditions) && lib.conditions.length > 0;
   }
@@ -7342,8 +7398,11 @@
     if (!lib) return "还没配任何槽位";
     if (str(lib.main.body)) parts.push("主站参考图1");
     if (str(lib.main.head)) parts.push("主站参考图2");
-    if (str(lib.backup.image)) parts.push("副站参考图1");
-    if (str(lib.backup.image2)) parts.push("副站参考图2");
+    if (lib.backup.follow_main) parts.push("副站与主站一致");
+    else {
+      if (str(lib.backup.image)) parts.push("副站参考图1");
+      if (str(lib.backup.image2)) parts.push("副站参考图2");
+    }
     if (lib.suyan && lib.suyan.enabled && str(lib.suyan.image)) parts.push("夜间素颜");
     var conds = Array.isArray(lib.conditions) ? lib.conditions : [];
     if (conds.length) parts.push("条件参考图 " + conds.length + " 条");
@@ -7370,7 +7429,7 @@
     if (!lib) return false;
     style = style || lib.current_style;
     if (style === "anime" || style === "doll") return !!str((lib.style_images || {})[style]);
-    return !!(str(lib.main.body) || (lib.backup.enabled && str(lib.backup.image)));
+    return !!(str(lib.main.body) || (!lib.backup.follow_main && lib.backup.enabled && str(lib.backup.image)));
   }
 
   async function handleAdoptBuiltin(btn) {
@@ -7722,7 +7781,12 @@
         toast(normalizeError(err), "err");
         return;
       }
-      applyRefLibrary(result && result.library);
+      var previous = state.referenceLibrary;
+      var updated = result && result.library;
+      if (updated && updated.backup_sync_available && previous && previous.backup_sync_available) {
+        updated.backup.follow_main = previous.backup.follow_main;
+      }
+      applyRefLibrary(updated);
       setStatus($("#ref-status"), "已上传「" + label + "」", "ok");
       toast("已上传参考图「" + label + "」", "ok");
       if (!target || !target.slot) return;
@@ -7753,9 +7817,12 @@
 
   function refSlotsPayload() {
     var lib = state.referenceLibrary || normalizeReferenceLibrary(null);
+    var backup = { enabled: !!lib.backup.enabled, single: !!lib.backup.single,
+      image: str(lib.backup.image), image2: str(lib.backup.image2) };
+    if (lib.backup_sync_available) backup.follow_main = !!lib.backup.follow_main;
     return {
       main: { dual: !!lib.main.dual, body: str(lib.main.body), head: str(lib.main.head) },
-      backup: { enabled: !!lib.backup.enabled, single: !!lib.backup.single, image: str(lib.backup.image), image2: str(lib.backup.image2) },
+      backup: backup,
       suyan: { enabled: !!(lib.suyan && lib.suyan.enabled), image: str(lib.suyan && lib.suyan.image) }
     };
   }
@@ -7819,6 +7886,16 @@
       dual.checked = !!lib.main.dual;
       dual.disabled = false;
     }
+    var shared = lib.backup.follow_main;
+    var syncWrap = $("#ref-backup-sync-wrap");
+    if (syncWrap) syncWrap.hidden = !lib.backup_sync_available;
+    var sync = $("#ref-backup-sync");
+    if (sync) {
+      sync.disabled = !lib.backup_sync_available;
+      sync.checked = shared;
+    }
+    var independent = $("#ref-backup-independent");
+    if (independent) independent.hidden = shared;
     var enabled = $("#ref-backup-enabled");
     if (enabled) enabled.checked = !!lib.backup.enabled;
     var single = $("#ref-backup-single");
@@ -7832,13 +7909,13 @@
     var backupHost = $("#ref-backup-slots");
     if (backupHost) {
       clear(backupHost);
-      if (lib.backup.enabled) {
+      if (!shared && lib.backup.enabled) {
         backupHost.appendChild(refSlotCard("backup", "backup1", false));
         if (!lib.backup.single) backupHost.appendChild(refSlotCard("backup", "backup2", false));
       }
     }
     var backupWrap = $("#ref-backup-wrap");
-    if (backupWrap) backupWrap.hidden = !lib.backup.enabled;
+    if (backupWrap) backupWrap.hidden = shared || !lib.backup.enabled;
     /* 夜间素颜：勾选框 + 一张素颜三视图槽位（启用时必须上传） */
     var suyanBox = $("#ref-suyan-enabled");
     if (suyanBox) suyanBox.checked = !!(lib.suyan && lib.suyan.enabled);
@@ -7883,7 +7960,7 @@
       setStatus($("#ref-slot-status"), "保存中…", "run");
       try {
         var snapshot = await api(Object.assign({ action: "save_ref_slots" }, refSlotsPayload()));
-        applyRefLibrary(snapshot);
+        applyRefLibrary(snapshot, true);
         setStatus($("#ref-slot-status"), "主站/副站/素颜参考图设置已保存", "ok");
         toast("主站/副站/素颜参考图设置已保存", "ok");
       } catch (err) {
@@ -7924,18 +8001,30 @@
     if (!lib) return tags;
     if (str(lib.main.body) === id) tags.push("槽位 主站参考图1");
     if (str(lib.main.head) === id) tags.push("槽位 主站参考图2");
-    if (str(lib.backup.image) === id) tags.push("槽位 副站参考图1");
-    if (str(lib.backup.image2) === id) tags.push("槽位 副站参考图2");
+    var retained = false;
+    if (lib.backup.follow_main) {
+      retained = str(lib.backup.image) === id || str(lib.backup.image2) === id;
+    } else {
+      if (str(lib.backup.image) === id) tags.push("槽位 副站参考图1");
+      if (str(lib.backup.image2) === id) tags.push("槽位 副站参考图2");
+    }
     if (lib.suyan && str(lib.suyan.image) === id) tags.push("夜间素颜参考图");
     (lib.conditions || []).forEach(function (cond) {
       var label = str(cond.label) || str(cond.id) || "未命名";
-      var images = cond.images || {};
-      var where = [];
-      ["main1", "main2", "backup1", "backup2"].forEach(function (slot) {
-        if (str(images[slot]) === id) where.push(str(REF_TARGET_LABELS[slot]) || slot);
+      var variants = cond.variants && cond.variants.length ? cond.variants : [cond];
+      variants.forEach(function (variant, index) {
+        var where = Object.keys(variant.images || {}).filter(function (slot) {
+          if (str(variant.images[slot]) !== id) return false;
+          if (!lib.backup.follow_main || slot.indexOf("main") === 0) return true;
+          retained = true;
+          return false;
+        }).map(function (slot) {
+          return lib.backup.follow_main ? REF_SHARED_LABELS[slot] : str(REF_TARGET_LABELS[slot]) || slot;
+        });
+        if (where.length) tags.push("条件 " + label + " · 第 " + (index + 1) + " 套（" + where.join("、") + "）");
       });
-      if (where.length) tags.push("条件 " + label + "（" + where.join("、") + "）");
     });
+    if (retained) tags.push("已保留，取消同步后使用");
     return tags;
   }
 
@@ -8103,6 +8192,7 @@
       var end = md(endYear, cond.end_month, cond.end_day);
       return (cond.start_year ? "" : "每年 ") + start + " 到 " + end;
     }
+    if (cond.type === "default") return "默认穿搭";
     if (cond.type === "probability") return "概率 " + (Number(cond.percent) || 30) + "%";
     return "气温" + (cond.op === "gt" ? "高于" : "低于") + " " + (Number(cond.value) === 0 ? 0 : Number(cond.value) || 10) + "℃";
   }
@@ -8113,9 +8203,28 @@
     return "其他";
   }
 
+  function refOutfitError(items) {
+    if (!items.length || items.length > 30) return "每条规则需要 1 到 30 套穿搭";
+    var sum = 0;
+    for (var i = 0; i < items.length; i++) {
+      var value = items[i].percent;
+      if (!isFinite(value) || value < 0.1 || value > 100 || Math.round(value * 10) / 10 !== value) {
+        return "第 " + (i + 1) + " 套概率应为 0.1 到 100，最多一位小数";
+      }
+      var images = items[i].images || {};
+      var backup = (state.referenceLibrary || {}).backup || {};
+      if (backup.follow_main ? !images.main1 && !images.main2 : !Object.keys(images).length) {
+        return "第 " + (i + 1) + " 套还没选参考图";
+      }
+      sum += Math.round(value * 10);
+    }
+    return sum > 1000 ? "超出 " + (sum - 1000) / 10 + "%，请调低概率" : "";
+  }
+
   function refCondRow(cond) {
     cond = cond || {};
     var lib = state.referenceLibrary || normalizeReferenceLibrary(null);
+    var shared = !!(lib.backup && lib.backup.follow_main);
     var row = el("div", "ref-cond");
     var line = el("div", "ref-cond-row");
 
@@ -8124,7 +8233,8 @@
     var typeSelect = document.createElement("select");
     typeSelect.className = "input ref-cond-type";
     typeSelect.setAttribute("aria-label", "条件类型");
-    var types = Array.isArray(lib.types) && lib.types.length ? lib.types : REF_TYPES;
+    var types = REF_TYPES.slice();
+    if (cond.type === "probability") types.push({ type: "probability", label: "旧版独立概率" });
     types.forEach(function (item) {
       var option = document.createElement("option");
       option.value = str(item.type);
@@ -8154,13 +8264,22 @@
     line.appendChild(del);
     row.appendChild(line);
 
-    /* 一条条件同时设置主站和副站的参考图：每个位置单独挑一张，
-       选「不替换」＝这个位置保持默认参考图 */
-    var imageSelects = {};
-    function buildSlotSelect(slot) {
+    var cards = el("div", "ref-outfits");
+    var footer = el("div", "ref-cond-row");
+    var add = el("button", "btn btn-ghost btn-mini", "＋ 添加穿搭");
+    var total = el("span", "ref-outfit-total");
+    total.setAttribute("aria-live", "polite");
+    add.type = "button";
+    footer.appendChild(add);
+    footer.appendChild(total);
+    row.appendChild(cards);
+    row.appendChild(footer);
+    var outfits = [];
+
+    function buildSlotSelect(slot, selected) {
       var select = document.createElement("select");
       select.className = "input ref-cond-image";
-      select.setAttribute("aria-label", REF_SLOT_LABELS[slot] || slot);
+      select.setAttribute("aria-label", shared ? REF_SHARED_LABELS[slot] : REF_SLOT_LABELS[slot] || slot);
       var keep = document.createElement("option");
       keep.value = "";
       keep.textContent = "不替换";
@@ -8171,30 +8290,102 @@
         option.textContent = str(item.label) || str(item.id);
         select.appendChild(option);
       });
-      var want = str((cond.images || {})[slot]);
+      var want = str(selected[slot]);
       select.value = images.some(function (item) { return str(item.id) === want; })
         ? want : "";
       if (!images.length) select.disabled = true;
       return select;
     }
 
-    [["main", "主站参考图", ["main1", "main2"]],
-     ["backup", "副站参考图", ["backup1", "backup2"]]].forEach(function (group) {
-      var siteRow = el("div", "ref-cond-site" + (group[0] === "backup" ? " ref-cond-site-backup" : ""));
-      siteRow.appendChild(el("span", "ref-cond-site-label", group[1]));
-      group[2].forEach(function (slot) {
-        var box = el("span", "ref-cond-site-slot");
-        box.appendChild(el("span", "ref-cond-site-name", str(REF_TARGET_LABELS[slot]) || slot));
-        var select = buildSlotSelect(slot);
-        imageSelects[slot] = select;
-        box.appendChild(select);
-        siteRow.appendChild(box);
+    function readOutfits() {
+      return outfits.map(function (outfit) {
+        // Keep independent choices attached to their own variant, even after removing a row.
+        var img = {};
+        if (shared && outfit.original.backup1) img.backup1 = outfit.original.backup1;
+        if (shared && outfit.original.backup2) img.backup2 = outfit.original.backup2;
+        Object.keys(outfit.selects).forEach(function (slot) {
+          var value = str(outfit.selects[slot].value);
+          if (value) img[slot] = value;
+        });
+        return { images: img, percent: Number(outfit.input.value) };
       });
-      row.appendChild(siteRow);
+    }
+    function updateTotal() {
+      var items = readOutfits();
+      var remaining = 1000;
+      var warning = refOutfitError(items);
+      items.forEach(function (item, index) {
+        outfits[index].title.textContent = "穿搭 " + (index + 1);
+        outfits[index].remove.hidden = items.length === 1;
+        remaining -= Math.round(item.percent * 10);
+      });
+      total.classList.toggle("invalid", !!warning);
+      total.textContent = warning || ("合计 " + ((1000 - remaining) / 10) + "% · "
+        + (remaining ? "剩余 " + remaining / 10 + "% 继续匹配" : "已分配完"));
+      add.disabled = items.length >= 30 || typeSelect.value === "probability";
+      return remaining;
+    }
+    function addOutfit(variant) {
+      var selected = variant.images || {};
+      var card = el("div", "ref-outfit");
+      var head = el("div", "ref-cond-row");
+      var title = el("strong");
+      var input = numberInput(variant.percent, 0.1, 100, 0.1);
+      input.className = "input input-number ref-outfit-percent";
+      input.setAttribute("aria-label", "这套穿搭的概率（百分比）");
+      var remove = el("button", "btn btn-ghost btn-mini", "移除这套");
+      remove.type = "button";
+      head.appendChild(title);
+      head.appendChild(document.createTextNode("概率"));
+      head.appendChild(input);
+      head.appendChild(document.createTextNode("%"));
+      head.appendChild(remove);
+      card.appendChild(head);
+      var imageSelects = {};
+      var groups = [["main", shared ? "参考图" : "主站参考图", ["main1", "main2"]]];
+      if (!shared) groups.push(["backup", "副站参考图", ["backup1", "backup2"]]);
+      groups.forEach(function (group) {
+        var siteRow = el("div", "ref-cond-site" + (group[0] === "backup" ? " ref-cond-site-backup" : ""));
+        siteRow.appendChild(el("span", "ref-cond-site-label", group[1]));
+        group[2].forEach(function (slot) {
+          var box = el("span", "ref-cond-site-slot");
+          box.appendChild(el("span", "ref-cond-site-name",
+            shared ? REF_SHARED_LABELS[slot] : str(REF_TARGET_LABELS[slot]) || slot));
+          var select = buildSlotSelect(slot, selected);
+          imageSelects[slot] = select;
+          box.appendChild(select);
+          siteRow.appendChild(box);
+        });
+        card.appendChild(siteRow);
+      });
+      cards.appendChild(card);
+      var item = { input: input, title: title, selects: imageSelects, original: selected, remove: remove };
+      outfits.push(item);
+      card.addEventListener("input", updateTotal);
+      card.addEventListener("change", updateTotal);
+      remove.addEventListener("click", function () {
+        if (outfits.length <= 1) return;
+        outfits.splice(outfits.indexOf(item), 1);
+        cards.removeChild(card);
+        updateTotal();
+      });
+      updateTotal();
+    }
+    var initial = cond.variants && cond.variants.length ? cond.variants
+      : [{ images: cond.images || {}, percent: cond.type === "probability" ? cond.percent : 100 }];
+    initial.forEach(addOutfit);
+    add.addEventListener("click", function () {
+      var remaining = updateTotal();
+      // Never silently redistribute percentages already entered by the user.
+      addOutfit({ percent: remaining > 0 ? remaining / 10 : "", images: {} });
+      var input = outfits[outfits.length - 1].input;
+      if (remaining <= 0) input.value = "";
+      input.focus();
+      updateTotal();
     });
     row.appendChild(el("div", "field-hint",
-      "一条条件可以同时换主站和副站；某个位置选「不替换」就保持默认参考图。"
-      + "主站参考图2 只在勾了「生图站支持双参考图」时生效，副站参考图2 只在副站没勾「副站只有单参考图」时生效"));
+      shared ? "每套穿搭只选一次。选择「不替换」时，这个位置继续使用后续规则或默认图。" :
+        "先调低已有穿搭的比例，再添加新穿搭。每套至少选一个位置，主站和副站可分别选图。"));
 
     var model = {
       startYear: cond.start_year || null,
@@ -8204,10 +8395,9 @@
       endMonth: cond.end_month ? Number(cond.end_month) : null,
       endDay: cond.end_day ? Number(cond.end_day) : null,
       op: str(cond.op) === "gt" ? "gt" : "lt",
-      value: isFinite(Number(cond.value)) ? Number(cond.value) : 10,
-      percent: isFinite(Number(cond.percent)) ? Number(cond.percent) : 30
+      value: isFinite(Number(cond.value)) ? Number(cond.value) : 10
     };
-    var inputs = { op: null, value: null, percent: null };
+    var inputs = { op: null, value: null };
 
     function yearInput(value, which) {
       var input = document.createElement("input");
@@ -8255,7 +8445,7 @@
       clear(extra);
       inputs.op = null;
       inputs.value = null;
-      inputs.percent = null;
+      updateTotal();
       var type = typeSelect.value;
       if (type === "date") {
         var startYear = yearInput(model.startYear, "startYear");
@@ -8308,15 +8498,8 @@
         extra.appendChild(inputs.value);
         extra.appendChild(document.createTextNode("℃"));
       } else {
-        inputs.percent = numberInput(model.percent, 1, 100, 1);
-        inputs.percent.className = "input input-number ref-cond-num";
-        inputs.percent.title = "每天命中的概率";
-        inputs.percent.addEventListener("input", function () {
-          model.percent = clampInt(inputs.percent.value, 1, 100, model.percent);
-        });
-        extra.appendChild(document.createTextNode("每天 "));
-        extra.appendChild(inputs.percent);
-        extra.appendChild(document.createTextNode("% 概率"));
+        extra.appendChild(el("span", "muted-inline", type === "default"
+          ? "日期和气温都没选中时使用" : "保留旧版抽签方式，切到默认穿搭后可添加多套"));
       }
     }
     typeSelect.addEventListener("change", buildExtra);
@@ -8330,11 +8513,13 @@
         type: type,
         enabled: !!enable.checked
       };
-      ["main1", "main2", "backup1", "backup2"].forEach(function (slot) {
-        var select = imageSelects[slot];
-        var value = select ? str(select.value) : "";
-        if (value) out.images[slot] = value;
-      });
+      var variants = readOutfits();
+      out.images = variants[0].images;
+      if (type !== "probability") out.variants = variants;
+      else {
+        out.percent = variants[0].percent;
+        if (variants.length > 1) out.__legacy_conflict = true;
+      }
       if (cond.id) out.id = str(cond.id);
       if (type === "date") {
         out.start_year = model.startYear || null;
@@ -8355,16 +8540,14 @@
       } else if (type === "temp") {
         out.op = model.op === "gt" ? "gt" : "lt";
         out.value = isFinite(Number(model.value)) ? Number(model.value) : 10;
-      } else {
-        out.percent = clampInt(model.percent, 1, 100, 30);
       }
-      if (!out.label) out.label = refCondAutoLabel(out);
+      if (!out.label || out.label === refCondAutoLabel(cond)) out.label = refCondAutoLabel(out);
       return out;
     };
     return row;
   }
 
-  function renderRefConditions() {
+  function renderRefConditions(draft) {
     var host = $("#ref-conds");
     if (!host) return;
     clear(host);
@@ -8375,7 +8558,7 @@
     if (empty) empty.hidden = images.length > 0;
     var addBtn = $("#ref-cond-add");
     if (addBtn) addBtn.disabled = !images.length;
-    (lib.conditions || []).forEach(function (cond) {
+    (draft || lib.conditions || []).forEach(function (cond) {
       host.appendChild(refCondRow(cond));
     });
   }
@@ -8390,7 +8573,7 @@
     host.appendChild(refCondRow({
       id: "",
       label: "",
-      images: { main1: str(images[0].id) },
+      images: {},
       type: "temp",
       enabled: true,
       op: "lt",
@@ -8416,11 +8599,15 @@
     var lib = state.referenceLibrary;
     if (!lib) { toast("参考图还没加载完成", "warn"); return; }
     var conditions = collectRefConditions();
+    if (conditions.filter(function (c) { return c.enabled && c.type === "default"; }).length > 1) {
+      setStatus($("#ref-cond-status"), "请把默认穿搭放在同一条规则里，只启用一条。", "err");
+      return;
+    }
     for (var i = 0; i < conditions.length; i++) {
-      var pickedSlots = conditions[i].images ? Object.keys(conditions[i].images) : [];
-      if (!pickedSlots.length) {
-        setStatus($("#ref-cond-status"),
-          "第 " + (i + 1) + " 条条件还没有给主站或副站选参考图", "err");
+      var error = conditions[i].__legacy_conflict ? "旧版模式只能保留一套，请切换为默认穿搭"
+        : refOutfitError(conditions[i].variants || [conditions[i]]);
+      if (error) {
+        setStatus($("#ref-cond-status"), "第 " + (i + 1) + " 条规则 · " + error, "err");
         return;
       }
       if (conditions[i].type === "date" && conditions[i].__end_incomplete) {
@@ -8433,7 +8620,9 @@
     await exclusive("refs", btn, async function () {
       setStatus($("#ref-cond-status"), "保存中…", "run");
       try {
-        var snapshot = await api({ action: "save_ref_conditions", conditions: conditions });
+        var payload = { action: "save_ref_conditions", conditions: conditions };
+        if (lib.backup_sync_available) payload.follow_main = !!lib.backup.follow_main;
+        var snapshot = await api(payload);
         applyRefLibrary(snapshot);
         setStatus($("#ref-cond-status"), "已保存 " + conditions.length + " 条条件", "ok");
         toast("条件参考图已保存", "ok");
@@ -8470,14 +8659,14 @@
     });
   }
 
-  function renderRefPanel() {
+  function renderRefPanel(keepConditions) {
     var lib = state.referenceLibrary;
     if (!lib) return;
     renderRefTakeover();
     renderRefSlots();
     renderStyleReferences();
     renderRefWall();
-    renderRefConditions();
+    if (keepConditions !== true) renderRefConditions();
   }
 
   function selectTab(name) {
@@ -8790,6 +8979,18 @@
       state.referenceLibrary.main.dual = !!refMainDual.checked;
       renderRefSlots();
       setStatus($("#ref-slot-status"), "勾选已改；点「保存主站/副站设置」才写入", "warn");
+    });
+    var refBackupSync = $("#ref-backup-sync");
+    if (refBackupSync) refBackupSync.addEventListener("change", function () {
+      var lib = state.referenceLibrary;
+      if (!lib || !lib.backup_sync_available) return;
+      var draft = collectRefConditions();
+      lib.backup.follow_main = !!refBackupSync.checked;
+      renderRefSlots();
+      renderRefTakeover();
+      renderRefWall();
+      renderRefConditions(draft);
+      setStatus($("#ref-slot-status"), "同步选择已改，请保存主站/副站设置或条件参考图", "warn");
     });
     var refBackupEnabled = $("#ref-backup-enabled");
     if (refBackupEnabled) refBackupEnabled.addEventListener("change", function () {

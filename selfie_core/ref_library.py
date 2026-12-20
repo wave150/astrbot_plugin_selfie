@@ -17,8 +17,8 @@
 22:00~次日 07:00 在室内睡觉房间拍的照片，脸部参考图换成这张图；
 它不占用上面四个槽位，也不参与条件参考图。
 
-条件参考图按「日期 > 气温 > 概率」的优先级覆盖它配过的位置；每个位置各自取
-「命中且配了这个位置」的条件里优先级最高的那一条。
+日期、气温、默认规则按顺序匹配。每条规则内按百分比抽一套图，
+同一穿搭日的主副站与所有槽位共用结果。未分配的比例继续匹配后续规则。
 
 一条条件用 ``images: {slot: 图片编号}`` 同时给主站 / 副站挑图（没选的位置不存），
 所以同一个触发条件写一条就能同时换主站和副站。旧数据里的 ``image_id`` /
@@ -31,6 +31,7 @@ from copy import deepcopy
 from datetime import date, datetime
 import json
 import os
+import random
 from pathlib import Path
 import re
 import threading
@@ -53,10 +54,10 @@ TARGETS = {
     "backup": ({"index": 1, "slot": "backup1", "label": "副站参考图1"},
                {"index": 2, "slot": "backup2", "label": "副站参考图2"}),
 }
-CONDITION_TYPES = ("date", "temp", "probability")
-CONDITION_LABELS = {"date": "指定日期范围", "temp": "当日平均气温", "probability": "每天概率"}
-# 数字越小优先级越高：日期 > 气温 > 概率
-PRIORITY = {"date": 0, "temp": 1, "probability": 2}
+CONDITION_TYPES = ("date", "temp", "default")
+CONDITION_LABELS = {"date": "指定日期范围", "temp": "当日平均气温", "default": "默认穿搭"}
+# Only old libraries contain independent probability rules.
+PRIORITY = {"date": 0, "temp": 1, "default": 2, "probability": 2}
 MAX_EDGE = 1536
 THUMB_EDGE = 480
 MAX_UPLOAD_BYTES = 12 * 1024 * 1024
@@ -68,11 +69,22 @@ class RefLibraryError(ValueError):
     """参考图库的输入有问题；消息直接给用户看。"""
 
 
+def backup_sync_available(config_getter):
+    """Check the configured character reference limit, excluding any pose."""
+    if not callable(config_getter):
+        return False
+    try:
+        return int(config_getter("image_max_refs_backup", 1)) > 1
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def empty_document():
     return {
         "version": 1,
         "main": {"dual": True, "body": "", "head": ""},
-        "backup": {"enabled": False, "single": True, "image": "", "image2": ""},
+        "backup": {"enabled": False, "single": True, "image": "", "image2": "",
+                   "follow_main": False},
         # 夜间素颜：22:00 到次日 07:00 在室内睡觉房间时，脸部参考图换成这张素颜三视图
         "suyan": {"enabled": False, "image": ""},
         "images": {},
@@ -160,6 +172,8 @@ def condition_matches(condition, *, today: date | None = None,
         except (TypeError, ValueError):
             return False
         return mean < value if condition.get("op") == "lt" else mean > value
+    if kind == "default":
+        return True
     if kind == "probability":
         return bool((rolls or {}).get(str(condition.get("id") or "")))
     return False
@@ -259,6 +273,8 @@ def merge_equivalent_conditions(conditions):
         condition = public_condition(condition)
         target = None
         for item in merged:
+            if item.get("variants") or condition.get("variants"):
+                continue
             if not _same_trigger(item, condition):
                 continue
             if bool(item.get("enabled", True)) != bool(condition.get("enabled", True)):
@@ -280,8 +296,23 @@ def merge_equivalent_conditions(conditions):
     return merged
 
 
+def _daily_outfit(condition, day):
+    """Pick the whole outfit once per rule and local day, independent of request order."""
+    variants = condition.get("variants")
+    if not variants:
+        return condition
+    # Tenths of a percent avoid floating point gaps at adjacent boundaries.
+    seed = f"{day}:{condition.get('id', '')}"
+    draw = random.Random(seed).randrange(1000)
+    for variant in variants:
+        draw -= round(variant["percent"] * 10)
+        if draw < 0:
+            return dict(condition, **variant)
+    return None
+
+
 def resolve_conditions(conditions, *, today: date | None = None, mean=None,
-                       rolls=None) -> dict:
+                       rolls=None, outfit_day=None) -> dict:
     """每个位置取「命中且给它配了图」的条件里优先级最高的一条。
 
     返回 ``{slot: 条件行}``，行里带该位置要用的 ``image_id`` 和图片路径；
@@ -290,7 +321,9 @@ def resolve_conditions(conditions, *, today: date | None = None, mean=None,
     matched = []
     for condition in conditions or ():
         if condition_matches(condition, today=today, mean=mean, rolls=rolls):
-            matched.append(condition)
+            selected = _daily_outfit(condition, outfit_day or today)
+            if selected is not None:
+                matched.append(selected)
     # 同优先级保持用户写的顺序，结果稳定可预期
     matched.sort(key=lambda item: PRIORITY.get(item.get("type"), 99))
     picked = {}
@@ -304,6 +337,8 @@ def resolve_conditions(conditions, *, today: date | None = None, mean=None,
                     images[slot] = ""
         paths = condition.get("paths") if isinstance(condition.get("paths"), dict) else {}
         for slot in SLOTS:
+            if "paths" in condition and not paths.get(slot):
+                continue
             if slot in picked or slot not in images:
                 continue
             picked[slot] = dict(condition, image_id=images[slot],
@@ -343,6 +378,8 @@ def describe_condition(condition) -> str:
         return f"当日平均气温{op} {value}℃"
     if kind == "probability":
         return f"每天 {condition.get('percent')}% 概率"
+    if kind == "default":
+        return "默认穿搭"
     return str(condition.get("label") or "条件")
 
 
@@ -389,7 +426,7 @@ def _slot_of(target):
     return ""
 
 
-def normalize_condition(item, image_ids):
+def _normalize_images(item, image_ids):
     if not isinstance(item, dict):
         raise RefLibraryError("条件参考图格式无效")
     raw_images = item.get("images")
@@ -433,9 +470,35 @@ def normalize_condition(item, image_ids):
                 raise RefLibraryError("第二张参考图要先勾上「主站参考图2」或「副站参考图2」")
         for slot in targets:
             images[slot] = image_id2 if slot in ("main2", "backup2") and image_id2 else image_id
+    return images
+
+
+def normalize_condition(item, image_ids):
+    if not isinstance(item, dict):
+        raise RefLibraryError("条件参考图格式无效")
     kind = str(item.get("type") or "")
-    if kind not in CONDITION_TYPES:
-        raise RefLibraryError("条件类型无效，请选择日期 / 气温 / 概率")
+    if kind not in CONDITION_TYPES and kind != "probability":
+        raise RefLibraryError("条件类型无效，请选择日期、气温或默认穿搭")
+    variants = []
+    if "variants" in item:
+        raw = item["variants"]
+        if kind == "probability" or not isinstance(raw, list) or not 1 <= len(raw) <= 30:
+            raise RefLibraryError("每条日期、气温或默认规则可设置 1 到 30 套穿搭")
+        total = 0
+        for index, option in enumerate(raw, 1):
+            if not isinstance(option, dict) or isinstance(option.get("percent"), bool):
+                raise RefLibraryError(f"第 {index} 套穿搭格式无效")
+            value = option.get("percent")
+            percent = _number(value, 0.1, 100, f"第 {index} 套穿搭概率")
+            if float(value) != percent:
+                raise RefLibraryError("穿搭概率最多保留一位小数")
+            total += round(percent * 10)
+            if total > 1000:
+                raise RefLibraryError("同一条规则的穿搭概率合计不能超过 100%")
+            variants.append({"percent": percent, "images": _normalize_images(option, image_ids)})
+        images = variants[0]["images"]
+    else:
+        images = _normalize_images(item, image_ids)
     condition = {
         "id": _text(item.get("id"), 40, "条件编号") or uuid.uuid4().hex[:12],
         "label": _text(item.get("label"), 40, "条件名称"),
@@ -451,8 +514,10 @@ def normalize_condition(item, image_ids):
         condition["value"] = _number(item.get("value"), -60, 60, "气温阈值")
     elif kind == "date":
         condition.update(_normalize_date_rule(item))
-    else:
+    elif kind == "probability":
         condition["percent"] = _number(item.get("percent"), 1, 100, "概率")
+    if variants:
+        condition["variants"] = variants
     return condition
 
 
@@ -561,6 +626,7 @@ def normalize_slots(payload, image_ids):
         document["main"]["head"] = ""
     document["backup"] = {"enabled": bool(backup.get("enabled", False)),
                           "single": bool(backup.get("single", True)),
+                          "follow_main": backup.get("follow_main") is True,
                           "image": image_id(backup.get("image"), "副站参考图1"),
                           "image2": image_id(backup.get("image2"), "副站参考图2")}
     if not document["backup"]["enabled"]:
@@ -616,7 +682,8 @@ def _decode_image(data: bytes):
 class ReferenceLibrary:
     """``root`` 下的参考图库；构造和读取都不写盘。"""
 
-    def __init__(self, root):
+    def __init__(self, root, *, config_getter=None):
+        self._config_getter = config_getter
         self.root = Path(root)
         self.document_path = self.root / "library.json"
         self._mutex = threading.RLock()
@@ -684,6 +751,16 @@ class ReferenceLibrary:
 
     # ---- 快照给前端 ----
 
+    def follows_main(self, document=None):
+        """Use shared references only while the backup supports multiple images."""
+        getter = getattr(self, "_config_getter", None)
+        if not callable(getter):
+            return False
+        if document is None:
+            document = self.document()
+        return (document["backup"].get("follow_main") is True
+                and backup_sync_available(getter))
+
     def snapshot(self):
         document = self.document()
         images = []
@@ -720,7 +797,7 @@ class ReferenceLibrary:
             "targets": {site: [dict(row) for row in rows] for site, rows in TARGETS.items()},
             "types": [{"type": kind, "label": CONDITION_LABELS[kind]}
                       for kind in CONDITION_TYPES],
-            "priority": "日期 > 气温 > 概率 > 默认参考图",
+            "priority": "日期 > 气温 > 默认穿搭 > 原始参考图",
         }
 
     # ---- 图片文件 ----
@@ -815,16 +892,21 @@ class ReferenceLibrary:
             kept = []
             for item in document["conditions"]:
                 condition = public_condition(item)
-                images = dict(condition.get("images") or {})
-                if image_id not in images.values():
+                outfits = condition.get("variants") or [condition]
+                if not any(image_id in o["images"].values() for o in outfits):
                     kept.append(condition)
                     continue
-                trimmed = {slot: value for slot, value in images.items()
-                           if value != image_id}
-                if not trimmed:
+                remaining = []
+                for outfit in outfits:
+                    trimmed = {k: v for k, v in outfit["images"].items() if v != image_id}
+                    if trimmed:
+                        remaining.append(dict(outfit, images=trimmed))
+                if not remaining:
                     removed_conditions += 1
                     continue
-                condition["images"] = trimmed
+                if "variants" in condition:
+                    condition["variants"] = remaining
+                condition["images"] = dict(remaining[0]["images"])
                 updated_conditions += 1
                 kept.append(condition)
             document["images"].pop(image_id, None)
@@ -892,7 +974,7 @@ class ReferenceLibrary:
         main_path = path(document["main"].get("body"))
         if main_path:
             return main_path
-        if document["backup"].get("enabled"):
+        if document["backup"].get("enabled") and not self.follows_main(document):
             return path(document["backup"].get("image"))
         return ""
 
@@ -904,6 +986,9 @@ class ReferenceLibrary:
                 # 老调用方（例如「填入内置参考图」）只发主站 / 副站：素颜设置保持不变
                 payload = dict(payload, suyan=dict(document.get("suyan") or {}))
             main, backup, suyan = normalize_slots(payload, set(document["images"]))
+            # A hidden switch or older client must not erase the saved preference.
+            if not isinstance(payload.get("backup"), dict) or "follow_main" not in payload["backup"]:
+                backup["follow_main"] = document["backup"].get("follow_main") is True
             document["main"], document["backup"] = main, backup
             document["suyan"] = suyan
             self._save(document)
@@ -951,7 +1036,7 @@ class ReferenceLibrary:
                          "hat": bool(meta.get("hat")), "outer": bool(meta.get("outer"))})
         return rows
 
-    def save_conditions(self, items):
+    def save_conditions(self, items, *, follow_main=None):
         if not isinstance(items, list):
             raise RefLibraryError("条件参考图格式无效")
         if len(items) > 50:
@@ -967,9 +1052,31 @@ class ReferenceLibrary:
                     continue
                 seen.add(condition["id"])
                 cleaned.append(condition)
+            if sum(row["enabled"] and row["type"] == "default" for row in cleaned) > 1:
+                raise RefLibraryError("只能启用一条默认穿搭规则，请在同一条里添加多套穿搭")
+            if follow_main is not None:
+                document["backup"]["follow_main"] = follow_main is True
             document["conditions"] = cleaned
             self._save(document)
             return self.snapshot()
+
+    def sketch_backup_refs(self, outfit_path):
+        """Find an unambiguous backup for a manually selected outfit, independent of today's roll."""
+        if not outfit_path or self.follows_main():
+            return ()
+        rows = [self.slot_paths()]
+        for rule in self.condition_rows():
+            for variant in rule.get("variants") or (rule,):
+                rows.append(variant["paths"])
+        matches = set()
+        for paths in rows:
+            if paths.get("main1") != outfit_path or not paths.get("backup1"):
+                continue
+            # Workbench slots are body then head. Sketch inputs put identity first.
+            matches.add(tuple(dict.fromkeys(
+                path for path in (paths.get("backup2"), paths["backup1"]) if path
+            )))
+        return matches.pop() if len(matches) == 1 else ()
 
     def slot_paths(self):
         """默认参考图（不含条件）的槽位 → 文件路径；空串表示这个槽位没配。"""
@@ -979,7 +1086,9 @@ class ReferenceLibrary:
         paths["main1"] = self.image_path(main.get("body"))
         if main.get("dual"):
             paths["main2"] = self.image_path(main.get("head"))
-        if backup.get("enabled"):
+        if self.follows_main(document):
+            paths["backup1"], paths["backup2"] = paths["main1"], paths["main2"]
+        elif backup.get("enabled"):
             paths["backup1"] = self.image_path(backup.get("image"))
             if not backup.get("single"):
                 paths["backup2"] = self.image_path(backup.get("image2"))
@@ -1000,15 +1109,24 @@ class ReferenceLibrary:
     def condition_rows(self):
         """条件 + 每个位置要贴的图片路径，供出图时直接使用。"""
         rows = []
-        for condition in self.document()["conditions"]:
+        document = self.document()
+        shared = self.follows_main(document)
+        for condition in document["conditions"]:
             condition = public_condition(condition)
-            images = condition.get("images") or {}
-            paths = {}
-            for slot, image_id in images.items():
-                path = self.image_path(image_id)
-                if path:
-                    paths[slot] = path
-            if not paths:
-                continue
-            rows.append(dict(deepcopy(condition), paths=paths))
+            outfits = condition.get("variants") or [condition]
+            for outfit in outfits:
+                if shared:
+                    # Project the same variant onto both sites without rewriting the library.
+                    images = outfit["images"]
+                    outfit["images"] = {
+                        site + n: images["main" + n]
+                        for n in ("1", "2") if images.get("main" + n)
+                        for site in ("main", "backup")
+                    }
+                outfit["paths"] = {
+                    slot: path for slot, image_id in outfit["images"].items()
+                    if (path := self.image_path(image_id))
+                }
+            if any(outfit["paths"] for outfit in outfits):
+                rows.append(condition)
         return rows
