@@ -5,13 +5,13 @@
   "pages": {
     "selfie": {
       "title": "自拍工作台",
-      "description": "生图测试、素材入库、世界设置与事件编辑"
+      "description": "参考图、生图测试、生图站点、素材、世界设置与日程"
     }
   },
   "views": {
     "selfie": {
       "title": "自拍工作台",
-      "description": "生图测试、素材入库、世界设置与事件编辑"
+      "description": "参考图、生图测试、生图站点、素材、世界设置与日程"
     }
   }
 }

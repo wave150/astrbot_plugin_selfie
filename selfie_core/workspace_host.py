@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from .storage import JsonStateStore
+from .photo_trace import current_test
 from .scene_context import local_datetime
 
 from astrbot.api import logger
@@ -151,8 +152,7 @@ class WorkspaceHostMixin:
         if not isinstance(requested_style, str) or requested_style not in ('realistic', 'anime', 'doll'):
             raise ValueError('测试画风无效，请选择 realistic、anime 或 doll')
         sketch_id = cue_override.get('sketch_id') if isinstance(cue_override, dict) else None
-        style = ('realistic' if sketch_id is not None and requested_style != 'doll'
-                 else requested_style)
+        style = requested_style
         # 测试面板的「素颜」勾选：勾上就强制用参考图页启用并上传的那张素颜三视图，
         # 不用等到 22 点；参考图页没启用时直接告诉用户去启用，不静默忽略。
         bare_face = payload.get('bare_face', False)
@@ -296,21 +296,23 @@ class WorkspaceHostMixin:
                     getter_kwargs = {'bare_face': bare_face, 'style': style}
                     if ref_outfit is not None:
                         getter_kwargs['ref_outfit'] = ref_outfit
-                    try:
-                        refs = refs_getter(**getter_kwargs)
-                    except Exception:
-                        refs = None
+                    # Do not silently replace an explicitly selected outfit with today's refs.
+                    refs = refs_getter(**getter_kwargs)
                 if ref_outfit is not None:
                     # 工作台给参考图起了衣服名字：整套衣服以那张图为准，帽/外套按档位去掉
                     look = self._resolve_look(scene, removal={
                         'hat_off': bool(ref_outfit.get('hat_off')),
                         'coat_off': bool(ref_outfit.get('coat_off')),
                     }, style=style, ref_outfit=ref_outfit)
+                    if (style == "realistic" and not sketch_id and refs and refs[1]
+                            and look.get("ref_outfit_text")):
+                        look["ref_outfit_text"] += "。有两张参考图时，服装看图1，脸部五官以图2为准"
                 else:
                     look = self._resolve_look(scene, costume={'name': costume['name'],
                                               'desc': costume['description']}, force_costume=True,
                                               style=style)
-                model = str(self._cfg('model', 'gpt-image-2.5-flare'))
+                trace = current_test.get()
+                model = (trace and trace.model) or str(self._cfg('model', 'gpt-image-2.5-flare'))
                 if selfie_action is not None:
                     # 「自拍」来源：用选中的表情/手势拍一张前置摄像头自拍，构图按自拍提示词走。
                     data = await self._generate_selfie_shot(scene, model, style, look,

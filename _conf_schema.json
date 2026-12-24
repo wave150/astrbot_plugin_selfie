@@ -3,61 +3,123 @@
     "type": "string",
     "default": "",
     "description": "生图主站地址",
-    "hint": "主站 OpenAI 兼容 API 根地址，例如 https://example.com/v1。必须显式配置，不再借用其他模型服务的地址。"
+    "hint": "请在「自拍工作台 → 生图站点」中配置此项。",
+    "invisible": true
   },
   "api_key": {
     "type": "string",
     "default": "",
     "description": "生图主站密钥",
-    "hint": "主站的 API 密钥，与主站地址配套填写。不要把真实密钥提交到 Git 或公开截图。"
+    "hint": "主站的 API 密钥，与主站地址配套填写。不要把真实密钥提交到 Git 或公开截图。",
+    "invisible": true
+  },
+  "image_proxy_mode": {
+    "type": "string",
+    "default": "直连",
+    "options": [
+      "直连",
+      "系统代理",
+      "自定义代理"
+    ],
+    "description": "主站连接方式",
+    "hint": "用于获取模型和提交生图。系统代理取自 AstrBot 所在电脑，未设置时直连。自定义代理需另填地址。",
+    "invisible": true
+  },
+  "image_proxy_url": {
+    "type": "string",
+    "default": "",
+    "description": "主站代理地址",
+    "hint": "仅在自定义代理模式生效。填写可信 HTTP 或 HTTPS 代理地址，如 http://127.0.0.1:7897，不含账号和密码。",
+    "invisible": true
   },
   "api_base_backup": {
     "type": "string",
     "default": "",
     "description": "生图副站地址",
-    "hint": "可选副站地址（推荐配置，主站失败/限流时自动改用副站，不配也能用）。主站模型链全部失败后才会试副站。"
+    "hint": "请在「自拍工作台 → 生图站点」中配置此项。",
+    "invisible": true
   },
   "api_key_backup": {
     "type": "string",
     "default": "",
     "description": "生图副站密钥",
-    "hint": "副站密钥，与副站地址配套填写；不配置副站时留空，不影响使用。"
+    "hint": "副站密钥，与副站地址配套填写；不配置副站时留空，不影响使用。",
+    "invisible": true
+  },
+  "image_proxy_mode_backup": {
+    "type": "string",
+    "default": "直连",
+    "options": [
+      "直连",
+      "系统代理",
+      "自定义代理"
+    ],
+    "description": "副站连接方式",
+    "hint": "用于获取模型和提交生图。系统代理取自 AstrBot 所在电脑，未设置时直连。自定义代理需另填地址。",
+    "invisible": true
+  },
+  "image_proxy_url_backup": {
+    "type": "string",
+    "default": "",
+    "description": "副站代理地址",
+    "hint": "仅在自定义代理模式生效。填写可信 HTTP 或 HTTPS 代理地址，如 http://127.0.0.1:7897，不含账号和密码。",
+    "invisible": true
   },
   "model": {
     "type": "string",
     "default": "gpt-image-2.5-flare",
-    "description": "生图模型",
-    "hint": "主站与副站使用的生图模型名称。服务需支持 OpenAI 兼容图片接口；有参考图时调用 /images/edits。"
+    "description": "主站主力模型",
+    "hint": "请在「自拍工作台 → 生图站点」中配置此项。",
+    "invisible": true
   },
   "image_model_fallback": {
     "type": "string",
     "default": "gpt-image-2.5-sunburst, gpt-image-2",
     "description": "主站备用模型",
-    "hint": "主站的备用模型，逗号分隔，按顺序各尝试一次；主站模型链失败后再尝试副站一次。余额不足或密钥失效直接报错。留空沿用内置备用模型。"
+    "hint": "按顺序尝试，逗号分隔。留空沿用内置备用模型，填 - 表示不使用备用模型。",
+    "invisible": true
+  },
+  "model_backup": {
+    "type": "string",
+    "default": "",
+    "description": "副站主力模型",
+    "hint": "留空沿用本次请求的主力模型。可从副站单独获取模型列表。",
+    "invisible": true
+  },
+  "image_model_fallback_backup": {
+    "type": "string",
+    "default": "",
+    "description": "副站备用模型",
+    "hint": "可选，多个模型用逗号分隔，按顺序尝试。留空只尝试副站主力模型。",
+    "invisible": true
   },
   "image_size": {
     "type": "string",
     "default": "1024x1792",
     "description": "图片尺寸",
-    "hint": "生成图片尺寸，例如 1024x1792 或 1024x1536；请填写主副站实际支持的尺寸。"
+    "hint": "生成图片尺寸，例如 1024x1792 或 1024x1536；请填写主副站实际支持的尺寸。",
+    "invisible": true
   },
   "image_max_refs": {
     "type": "int",
     "default": 2,
     "description": "主站常规参考图上限",
-    "hint": "常规拍照默认 2 张。线稿特写按工作台的人物、服装槽位取图，动作线稿额外上传。"
+    "hint": "常规拍照默认 2 张。线稿特写按工作台的人物、服装槽位取图，动作线稿额外上传。",
+    "invisible": true
   },
   "image_max_refs_backup": {
     "type": "int",
     "default": 1,
     "description": "副站常规参考图上限",
-    "hint": "默认 1 张。设为 2 或更高后，可在自拍工作台的「副站参考图」勾选「与主站保持一致」。线稿特写会额外上传动作线稿。"
+    "hint": "默认 1 张。设为 2 或更高后，可在自拍工作台的「副站参考图」勾选「与主站保持一致」。线稿特写会额外上传动作线稿。",
+    "invisible": true
   },
   "image_min_gap_seconds": {
     "type": "int",
     "default": 12,
     "description": "生图请求间隔",
-    "hint": "两次生图尝试的最小间隔，单位秒，默认12。用于降低服务限流风险。"
+    "hint": "两次生图尝试的最小间隔，单位秒，默认12。用于降低服务限流风险。",
+    "invisible": true
   },
   "character_name": {
     "type": "string",
@@ -79,7 +141,11 @@
   },
   "context_mode": {
     "type": "string",
-    "options": ["关闭", "仅私聊", "私聊和群聊"],
+    "options": [
+      "关闭",
+      "仅私聊",
+      "私聊和群聊"
+    ],
     "default": "关闭",
     "description": "语境模式（实验）",
     "hint": "由当前聊天模型结合前文判断是否拍新照。群聊须 @ 机器人或提到角色名。需要支持工具调用的模型，可能误判并产生生图费用。明确口令直接执行，关闭后恢复关键词匹配。"
@@ -106,13 +172,15 @@
     "type": "bool",
     "default": false,
     "description": "允许无图生成",
-    "hint": "是否允许纯文生图兜底。默认关闭 —— 没有参考图时生成的图和她的长相完全不像，宁可报错也不要发一张不像的。只有找不到参考图或接口不支持 edits 时才会用到"
+    "hint": "是否允许纯文生图兜底。默认关闭 —— 没有参考图时生成的图和她的长相完全不像，宁可报错也不要发一张不像的。只有找不到参考图或接口不支持 edits 时才会用到",
+    "invisible": true
   },
   "qzone_model": {
     "type": "string",
     "default": "gpt-image-2.5-flare",
     "description": "空间配图模型",
-    "hint": "QQ 空间配图用的模型，默认和自拍一致（同样贴三视图）"
+    "hint": "空间配图独立使用的主站模型，可在生图模型配置页选择。",
+    "invisible": true
   },
   "qzone_hour_start": {
     "type": "int",

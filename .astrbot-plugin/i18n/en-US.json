@@ -5,13 +5,13 @@
   "pages": {
     "selfie": {
       "title": "Selfie Workspace",
-      "description": "Generation test, materials, world settings and event editor"
+      "description": "Reference images, tests, image providers, materials, world and schedule"
     }
   },
   "views": {
     "selfie": {
       "title": "Selfie Workspace",
-      "description": "Generation test, materials, world settings and event editor"
+      "description": "Reference images, tests, image providers, materials, world and schedule"
     }
   }
 }

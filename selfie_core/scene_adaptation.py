@@ -11,6 +11,8 @@ import math
 import re
 import unicodedata
 
+from .photo_trace import current_test
+
 _FIELDS = ("support_surface", "contact_points", "spatial_relations")
 _FORBIDDEN_ZH = re.compile(
     r"忽略|覆盖|改成|改为|替换|不要遵守|无视|重写|改写|删除|移除|必须|应当|指令|系统提示|"
@@ -96,6 +98,9 @@ async def adapt_scene_prompt(prompt, scene, chat_callable, timeout=45) -> str:
             "参考数据JSON：" + json.dumps({"original_prompt": prompt, "scene": scene},
                                       ensure_ascii=False, allow_nan=False)
         )
+        trace = current_test.get()
+        if trace is not None:
+            trace.preparation.append({"name": "场景适配", "prompt": request})
         async with asyncio.timeout(timeout):
             response = await chat_callable(prompt=request)
         data = _parse_supplement(response.completion_text)

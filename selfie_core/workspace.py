@@ -1159,6 +1159,13 @@ class WorkspaceService:
         owner = _text(owner, "owner")
         if not isinstance(payload, dict):
             raise ValueError("payload must be an object")
+        if action in {"station_settings", "station_models", "station_save", "station_common", "station_clear"}:
+            from . import station_config
+            try:
+                return await station_config.handle(self.host, action, payload)
+            except station_config.StationError as exc:
+                # Bridge clients may replace HTTP error details with a generic message.
+                return {"station_error": str(exc)}
         if action == "bootstrap":
             with self._lock:
                 cities, settings, events = self.cities(), self.settings(), self.events()

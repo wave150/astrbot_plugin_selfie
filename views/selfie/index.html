@@ -151,6 +151,17 @@
 
   .test-result { display: flex; flex-direction: column; gap: 10px; }
   .test-img { width: 100%; max-width: 520px; border-radius: 12px; border: 1px solid var(--border); background: var(--panel-2); cursor: zoom-in; }
+  .test-route { display:grid; grid-template-columns:minmax(130px,1fr) minmax(0,2fr) auto; gap:10px; align-items:end; margin-top:14px; }
+  .test-route .field { margin:0; min-width:0; }
+  .test-route .btn { min-height:40px; }
+  .test-trace { margin-top:16px; overflow-wrap:anywhere; }
+  .test-trace details { margin-top:10px; border:1px solid var(--border); border-radius:10px; padding:12px; }
+  .test-trace summary { font-weight:600; cursor:pointer; }
+  .test-trace pre { font:13px/1.7 var(--mono); white-space:pre-wrap; max-height:320px; overflow:auto; margin:6px 0; padding:10px; background:var(--bg); border-radius:8px; user-select:text; }
+  .test-refs { display:flex; gap:12px; flex-wrap:wrap; margin-top:8px; }
+  .test-refs button { width:min(165px,100%); color:inherit; background:none; border:none; padding:0; text-align:left; font-size:12px; cursor:zoom-in; }
+  .test-refs img { width:100%; height:140px; object-fit:contain; display:block; border-radius:8px; margin-bottom:5px; background:var(--bg); }
+  @media(max-width:640px) { .test-route { grid-template-columns:minmax(0,1fr); } }
   .test-meta { color: var(--muted); font-size: 12.5px; font-family: var(--mono); white-space: pre-wrap; }
 
   .thumb-row { display: flex; align-items: center; gap: 12px; margin-top: 10px; }
@@ -368,7 +379,7 @@
         <span class="badge" id="rev-badge">revision —</span>
         <span class="badge badge-busy" id="busy-badge" hidden>运行中…</span>
       </div>
-      <div class="appbar-sub">生图测试 · 参考图上传 · 素材入库 · 世界设置 · 事件编辑</div>
+      <div class="appbar-sub">参考图 · 生图测试 · 生图站点 · 素材与日程</div>
     </div>
     <div class="appbar-side">
       <span class="conn conn-loading" id="conn"><span class="conn-dot" id="conn-dot"></span><span id="conn-text">连接中…</span></span>
@@ -388,6 +399,7 @@
     <nav class="tabs" role="tablist" aria-label="自拍工作台功能">
       <button class="tab" type="button" role="tab" id="tab-refs" aria-controls="panel-refs" aria-selected="false" data-tab="refs">参考图</button>
       <button class="tab" type="button" role="tab" id="tab-test" aria-controls="panel-test" aria-selected="true" data-tab="test">生图测试</button>
+      <button class="tab" type="button" role="tab" id="tab-stations" aria-controls="panel-stations" aria-selected="false" data-tab="stations">生图站点</button>
       <button class="tab" type="button" role="tab" id="tab-material" aria-controls="panel-material" aria-selected="false" data-tab="material">添加素材</button>
       <button class="tab" type="button" role="tab" id="tab-world" aria-controls="panel-world" aria-selected="false" data-tab="world">世界设置</button>
       <button class="tab" type="button" role="tab" id="tab-events" aria-controls="panel-events" aria-selected="false" data-tab="events">事件编辑</button>
@@ -486,12 +498,31 @@
             <span>我已了解这次生成可能会产生费用，仍要生成</span>
           </label>
         </div>
+        <div class="test-route">
+          <div class="field">
+            <label class="field-label" for="t-site">生图站点</label>
+            <select class="input" id="t-site">
+              <option value="auto">按常规流程</option>
+              <option value="primary">主站</option>
+              <option value="backup">副站</option>
+            </select>
+          </div>
+          <div class="field">
+            <label class="field-label" for="t-model">生图模型</label>
+            <select class="input" id="t-model" disabled><option value="">按站点配置自动选择</option></select>
+          </div>
+          <button class="btn btn-ghost" type="button" id="t-model-fetch" hidden>获取可用模型</button>
+        </div>
+        <input class="input" id="t-model-id" aria-label="手动填写模型 ID" placeholder="填写模型 ID" maxlength="256" hidden />
+        <div class="field-hint" id="t-route-hint" aria-live="polite">按日常拍照的顺序使用主力、备用模型和副站。重试可能产生多次费用。</div>
         <div class="row-actions">
           <button class="btn btn-primary" id="t-go" type="button">生成测试图</button>
           <button class="btn btn-danger-text" id="t-cancel" type="button" hidden>取消生图</button>
+          <button class="btn btn-ghost" type="button" id="t-details" aria-expanded="false" aria-controls="t-trace" disabled>详情</button>
           <span class="status" id="t-status"></span>
         </div>
         <div class="field-hint" id="t-avail"></div>
+        <div class="test-trace" id="t-trace" hidden></div>
         <div class="field-hint">生图过程中可以点「取消生图」马上停下；直接退出自拍工作台（关页 / 刷新 / 回插件列表）也会自动取消这次生图，不会再白跑。</div>
       </section>
 
@@ -518,6 +549,117 @@
         </div>
         <div class="field-hint" id="album-hint"></div>
       </section>
+    </section>
+
+    <section class="panel-view" id="panel-stations" role="tabpanel" aria-labelledby="tab-stations" hidden>
+      <div id="station-root"></div>
+      <template id="station-template">
+<style>
+:host{color-scheme:light dark;--bg:#f4f6fa;--card:white;--ink:#17233a;--muted:#536381;--line:#dce2ed;--accent:#4743dc;--soft:#efefff;--warn:#a04216;--ok:#087359}
+@media(prefers-color-scheme:dark){:host{--bg:#111522;--ink:#ecf1fa;--muted:#abb9d0;--line:#38425a;--card:#1d2434;--soft:#30355c;--accent:#aaaaff;--warn:#ffb687;--ok:#7ce8c1}}
+*{box-sizing:border-box}
+:host{display:block;background:var(--bg);color:var(--ink);margin:0;font:14px/1.6 system-ui,"Microsoft YaHei",sans-serif}
+main{padding:4px 0 18px}
+h1,h2,p{margin:0}h1{font-size:19px}h2{font-size:18px}p,.status{color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+#sites{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,430px),1fr));gap:18px;margin:18px 0}
+fieldset{margin:0;min-width:0;padding:20px;background:var(--card);border:1px solid var(--line);border-radius:16px;box-shadow:0 4px 16px #19255008}
+label,.label{display:block;font-weight:600;font-size:13px;margin:14px 0 5px}
+input,button,select{font:inherit;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);padding:8px 10px;min-width:0}
+input,select{display:block;width:100%;font-weight:400;margin-top:4px}
+button{cursor:pointer;color:var(--accent);background:var(--card);white-space:nowrap;font-weight:600}
+button:hover{background:var(--soft)}button:disabled,fieldset:disabled button{opacity:.55;cursor:default}
+.save{background:#4944db;color:white;border-color:#4944db;padding-inline:20px}.save:hover{background:#3834af}
+.row{display:flex;align-items:center;gap:7px;margin-top:7px}.row input{flex:1;margin:0}
+.fetch{margin:8px 0}.status{min-height:22px}.warn{color:var(--warn)}.ok{color:var(--ok)}
+.list{padding:12px;background:var(--bg);border-radius:10px;margin-top:8px}
+.list input,.list select{background:var(--card)}
+.list select{font-size:13px;padding:4px}option{padding:5px}
+.list .row{flex-wrap:wrap}.list button,.order button{padding:4px 9px;font-size:13px}
+.order span{flex:1;overflow-wrap:anywhere}.order{border-bottom:1px solid var(--line);padding:5px 0}
+.footer{margin-top:18px;border-top:1px solid var(--line);padding-top:16px}
+.footer .status{flex:1} details{margin-top:16px}summary{cursor:pointer;color:var(--muted)}
+[hidden]{display:none!important}
+.fetch{width:100%;background:var(--soft);border-color:var(--accent);padding:10px}
+.list{padding:10px;margin:6px 0 16px}
+.catalog{max-height:322px;overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:8px}
+.choice{display:grid;grid-template-columns:minmax(0,1fr) 54px 54px;align-items:stretch;border-bottom:1px solid var(--line);padding-left:10px}
+.choice span{align-self:center;overflow-wrap:anywhere;font-size:13px;padding:7px 0}
+.choice label{display:grid;place-items:center;margin:0;min-height:42px;cursor:pointer}
+.choice input{margin:0;width:18px;height:18px;accent-color:var(--accent);cursor:pointer}
+.choice input:disabled{cursor:default}
+.choice.active{background:var(--soft);color:var(--accent);font-weight:600}
+.choice:hover{box-shadow:inset 3px 0 var(--accent)}
+.headings{font-weight:600;color:var(--muted);border:0}
+.headings span+span{text-align:center}
+.selection{margin:10px 0;overflow-wrap:anywhere;font-weight:600;color:var(--accent)}
+.inherit{margin-top:6px;font-size:12px}
+.manual{padding:10px 0}
+
+.fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(195px,100%),1fr));gap:12px}
+.check{display:flex;align-items:center;gap:8px}
+.check input{margin:0;width:17px;height:17px;accent-color:var(--accent)}
+.wipe{color:var(--warn)}
+</style>
+
+<main>
+<h1>生图站点</h1>
+<p>填好本站地址和密钥 → 获取可用模型 → 单选主力、勾选备用 → 保存。查询列表不会生成图片。</p>
+<div id="sites"><p role="status">正在读取插件配置…</p></div>
+<p>模型列表由站点返回，可能包含聊天模型。请选择支持 /images/edits 的生图模型。代理用于获取模型和提交生图，返回的外部图片链接仍独立直连下载。</p>
+<p>主站、副站和通用设置分别保存，下一次拍照生效。</p>
+<fieldset id="common" hidden style="margin-top:18px">
+<h2>通用生图设置</h2>
+<div class="fields">
+<label>图片尺寸<input name="image_size" placeholder="1024x1792"></label>
+<label>生图请求间隔（秒）<input name="image_min_gap_seconds" type="number" min="0" step="1" required></label>
+<label>主站常规参考图上限<input name="image_max_refs" type="number" min="1" step="1" required></label>
+<label>副站常规参考图上限<input name="image_max_refs_backup" type="number" min="1" step="1" required></label>
+</div>
+<p>尺寸填写宽 × 高，例如 1024x1792，或填 auto。线稿特写会额外上传动作线稿。副站上限大于 1 时，可在「参考图」勾选「与主站保持一致」。</p>
+<label class="check"><input name="allow_text_only" type="checkbox">允许无图生成</label>
+<p>参考图接口不可用时允许尝试纯文字生图，可能改变角色外观并产生额外费用。线稿特写始终需要参考图。</p>
+<div class="row footer"><button class="save">保存通用设置</button><div class="status result" role="status"></div></div>
+</fieldset>
+</main>
+<template id="card">
+<fieldset>
+<h2></h2>
+<label>API 根地址<input class="base" type="url" placeholder="https://example.com/v1" autocomplete="off" spellcheck="false"></label>
+<label>API 密钥<input class="key" type="password" autocomplete="new-password" spellcheck="false"></label>
+<label>连接方式<select class="route"><option>直连</option><option>系统代理</option><option>自定义代理</option></select></label>
+<div class="proxybox" hidden><label>HTTP 代理地址<input class="proxyurl" placeholder="http://127.0.0.1:7897" autocomplete="off" spellcheck="false"></label></div>
+<p class="routehint"></p>
+<button type="button" class="fetch">获取可用模型</button>
+<div class="status info" role="status"></div>
+<div class="list" hidden>
+<input type="search" class="search" placeholder="搜索模型 ID，例如 image" aria-label="搜索模型">
+<div class="choice headings"><span>模型 ID</span><span>主力</span><span>备用</span></div>
+<div class="catalog" role="group" aria-label="可用模型"></div>
+</div>
+<div class="selection"></div>
+<button class="inherit" hidden>恢复跟随主站</button>
+<div class="label">备用模型 · 按勾选顺序尝试</div>
+<div class="fallbacks"></div>
+<details class="manual">
+<summary>手动填写模型 ID</summary>
+<label>主力模型<input class="model" spellcheck="false" autocomplete="off"></label>
+<div class="row"><input class="extra" placeholder="备用模型 ID" aria-label="备用模型 ID" spellcheck="false"><button class="add">添加</button></div>
+</details>
+<details class="qbox">
+<summary>空间配图模型（单独设置）</summary>
+<label>空间配图模型<input class="qzone" spellcheck="false"></label>
+<datalist id="space-choices"></datalist>
+</details>
+<p class="missing warn" role="status"></p>
+<div class="row footer"><button class="save"></button><div class="status result" role="status"></div></div>
+<details class="remove-site">
+<summary>清除本站连接</summary>
+<label class="check"><input class="confirm-clear" type="checkbox">确认移除本站地址和密钥，保留模型和代理设置</label>
+<button class="wipe">清除地址和密钥</button>
+</details>
+</fieldset>
+</template>
+      </template>
     </section>
 
     <section class="panel-view" id="panel-material" role="tabpanel" aria-labelledby="tab-material" hidden>
@@ -1731,6 +1873,7 @@
       (function (entry) {
         var label = entry.label || JOB_TITLES[entry.action] || "后台任务";
         toast("正在接管后台任务：" + label + "…", "warn", 6000);
+        if (entry.action === "test") bindTestDetails(entry.job_id);
         pollJob(entry.job_id).then(function (result) {
           forgetPendingJob(entry.job_id);
           applyResumedJob(entry, result);
@@ -1817,12 +1960,26 @@
     var first = await api(Object.assign({ action: action }, payload || {}));
     var jobId = first && first.job_id !== undefined && first.job_id !== null ? String(first.job_id) : "";
     if (!jobId) return first;
-    if (action === "test") state.testJobId = jobId;
+    if (action === "test") {
+      state.testJobId = jobId;
+      bindTestDetails(jobId);
+      $("#t-img").hidden = true;
+      $("#t-img").removeAttribute("src");
+      $("#t-meta").textContent = "";
+      $("#t-empty").hidden = false;
+      $("#t-empty").textContent = "本次测试尚未返回图片。";
+    }
     rememberPendingJob(jobId, action);
     try {
       return await pollJob(jobId, onProgress);
     } finally {
-      if (action === "test" && state.testJobId === jobId) state.testJobId = "";
+      if (action === "test" && state.testJobId === jobId) {
+        state.testJobId = "";
+        if (detailJob === jobId && !$("#t-trace").hidden) {
+          bindTestDetails(jobId);
+          toggleTestDetails();
+        }
+      }
       forgetPendingJob(jobId);
     }
   }
@@ -4021,7 +4178,7 @@
 
   function testStyle() {
     var selected = state.testStyle || str((state.referenceLibrary || {}).current_style);
-    if (state.testActionSource === "sketch" && selected !== "doll") return "realistic";
+
     return selected === "anime" || selected === "doll" ? selected : "realistic";
   }
 
@@ -4038,7 +4195,7 @@
     }
     var styleHint = $("#t-style-hint");
     if (styleHint) styleHint.textContent = state.testActionSource === "sketch"
-      ? "指定线稿时：玩偶使用自己的玩偶三视图，缺图请先到参考图页上传；其它画风沿用真人线稿规则"
+      ? "指定线稿时：玩偶使用自己的玩偶三视图，缺图请先到参考图页上传；二次元使用角色图的画风，服装跟随穿搭条件"
       : "仅用于本次测试，不修改全局画风或用户偏好；需要先设置" + testStyleLabel(style) + "三视图";
     var reasons = testAvailability();
     var btn = $("#t-go");
@@ -4401,6 +4558,166 @@
     loadAlbum({ page: state.album.page + delta });
   }
 
+  let testRouteVersion = 0;
+  function testSiteLabel(site) {
+    return site === "primary" ? "主站" : site === "backup" ? "副站" : "按常规流程";
+  }
+
+  function chosenTestRoute() {
+    const site = $("#t-site").value;
+    if (site === "auto") return {};
+    const select = $("#t-model");
+    const model = select.value || $("#t-model-id").value.trim();
+    return !select.disabled && model ? {test_site:site, test_model:model} : null;
+  }
+
+  async function loadTestModels(fetchList) {
+    const version = ++testRouteVersion;
+    const site = $("#t-site").value, select = $("#t-model"), custom = $("#t-model-id");
+    const fetch = $("#t-model-fetch"), hint = $("#t-route-hint");
+    const auto = site === "auto";
+    const note = "只使用所选站点和模型，不修改站点配置。";
+    fetch.hidden = auto;
+    fetch.disabled = true;
+    if (!fetchList) {
+      custom.hidden = true;
+      custom.value = "";
+      select.disabled = true;
+      select.replaceChildren(new Option(auto ? "按站点配置自动选择" : "读取配置中…", ""));
+    }
+    if (auto) {
+      hint.textContent = "按日常拍照的顺序使用主力、备用模型和副站。重试可能产生多次费用。";
+      return;
+    }
+    hint.textContent = fetchList ? "正在获取可用模型…" : "正在读取站点配置…";
+    try {
+      const settings = await api({action:"test_stations"});
+      if (version !== testRouteVersion) return;
+      if (settings.station_error) throw new Error(settings.station_error);
+      const cfg = settings[site];
+      if (!cfg || !cfg.has_key || !cfg.base) {
+        select.replaceChildren(new Option("站点未配置", ""));
+        select.disabled = true;
+        custom.hidden = true;
+        hint.textContent = "请先到顶部「生图站点」保存" + testSiteLabel(site) + "地址和密钥。";
+        return;
+      }
+      const first = cfg.model || settings.primary.model;
+      const saved = [first].concat(cfg.fallbacks || []).filter(Boolean);
+      let more = [];
+      if (fetchList) {
+        const data = await api({action:"station_models", site:site, base:cfg.base});
+        if (version !== testRouteVersion) return;
+        if (data.station_error) throw new Error(data.station_error);
+        more = data.models;
+      }
+      const old = select.disabled ? first : select.value;
+      const options = Array.from(new Set(saved.concat(more)));
+      select.replaceChildren(...options.map(id => new Option(id + (id === first ? "（主力）" :
+        saved.includes(id) ? "（备用）" : ""), id)), new Option("手动填写模型 ID", ""));
+      if (!old || options.includes(old)) select.value = old;
+      select.disabled = false;
+      custom.hidden = !!select.value;
+      hint.textContent = note + (fetchList ? "获取到 " + more.length + " 个模型，列表中可能包含非生图模型。" :
+        "已列出配置中的模型，可点击「获取可用模型」查看更多。");
+    } catch (err) {
+      if (version !== testRouteVersion) return;
+      if (select.disabled) select.replaceChildren(new Option("暂时无法读取", ""));
+      hint.textContent = normalizeError(err) + (select.disabled ? "。若刚更新，请先重载插件再刷新工作台。" : "。仍可使用已列出的模型或手动填写。");
+    } finally {
+      if (version === testRouteVersion) fetch.disabled = false;
+    }
+  }
+
+  let detailJob = "", detailVersion = 0;
+  function bindTestDetails(jobId) {
+    ++detailVersion;
+    detailJob = jobId;
+    const box = $("#t-trace"), btn = $("#t-details");
+    clear(box);
+    box.hidden = true;
+    btn.disabled = !jobId;
+    btn.textContent = "详情";
+    btn.setAttribute("aria-expanded", "false");
+  }
+
+  async function toggleTestDetails() {
+    const box = $("#t-trace");
+    if (!box.hidden) { bindTestDetails(detailJob); return; }
+    const version = ++detailVersion, job = detailJob, btn = $("#t-details");
+    btn.textContent = "收起详情";
+    btn.setAttribute("aria-expanded", "true");
+    box.hidden = false;
+    box.textContent = "正在读取本次测试输入…";
+    try {
+      const data = await api({action:"test_details", job_id:job});
+      if (version !== detailVersion) return;
+      clear(box);
+      const attempts = data.attempts, cache = new Map();
+      const stateText = data.state === "running" ? "生成中" : data.state === "done" ? "已完成" : data.error || "失败";
+      box.append(el("strong", "", testSiteLabel(data.site) + " · " + attempts.length + " 次生图请求 · " + stateText));
+      box.append(el("div", "field-hint", "仅保留最近一次测试，结束后最多可查看 15 分钟。点击参考图查看原图。"));
+      if (data.state === "running") {
+        const refresh = el("button", "btn btn-ghost", "刷新详情");
+        refresh.type = "button";
+        refresh.onclick = function () { bindTestDetails(job); toggleTestDetails(); };
+        box.append(refresh);
+      }
+      function section(title, item, expanded, preparation) {
+        const block = el("details");
+        block.append(el("summary", "", title));
+        box.append(block);
+        function show() {
+          if (!block.open || block.childElementCount > 1 || version !== detailVersion) return;
+          if (!preparation) {
+            block.append(el("div", "field-hint", "POST " + item.endpoint + " · " + item.size + " · " +
+              item.n + " 张 · " + testStyleLabel(item.style)));
+          }
+          const refs = item.refs || [];
+          if (!preparation || refs.length) block.append(el("h4", "", refs.length ? "参考图（上传顺序）" : "未上传参考图"));
+          if (refs.length) {
+            const grid = el("div", "test-refs");
+            block.append(grid);
+            refs.forEach(function (ref, i) {
+              const title = (i + 1) + ". " + ref.name;
+              const button = el("button", "", title + " · 读取中…");
+              button.type = "button";
+              grid.append(button);
+              if (ref.index === null) { button.textContent = title + " · 超出快照容量"; return; }
+              if (!cache.has(ref.index)) {
+                cache.set(ref.index, api({action:"test_input", job_id:job, index:ref.index}));
+              }
+              cache.get(ref.index).then(function (result) {
+                if (version !== detailVersion) return;
+                const image = el("img");
+                image.alt = title;
+                image.src = result.image;
+                button.replaceChildren(image, el("span", "", title));
+                button.onclick = function () { openLightbox(result.image, title); };
+              }).catch(function () { button.textContent = title + " · 图片读取失败或已过期"; });
+            });
+          }
+          block.append(el("h4", "", preparation ? "准备阶段提示词" : "完整生图提示词"), el("pre", "", item.prompt));
+          if (item.negative && item.negative.length) {
+            block.append(el("h4", "", "本地负面词（未作为独立字段发送）"), el("pre", "", item.negative.join("\n")));
+          }
+        }
+        block.ontoggle = show;
+        block.open = expanded;
+        show();
+      }
+      data.preparation.forEach(function (item) { section(item.name, item, false, true); });
+      if (!attempts.length) box.append(el("p", "field-hint", "本次尚未发出生图请求。"));
+      attempts.forEach(function (item, index) {
+        const status = [item.http && "HTTP " + item.http, item.error].filter(Boolean).join(" · ");
+        section("第 " + (index + 1) + " 次 · " + testSiteLabel(item.site) + " · " + item.model +
+          " · " + (status || "等待响应"), item, index === attempts.length - 1, false);
+      });
+    } catch (err) {
+      if (version === detailVersion) box.textContent = "无法查看本次输入，详情可能已经过期。" + normalizeError(err);
+    }
+  }
+
   async function handleTest(btn) {
     if (!state.loaded) { toast("数据还没加载完成", "warn"); return; }
     var reasons = testAvailability();
@@ -4545,7 +4862,12 @@
       : sceneMode === "home" ? "场景：家 / " + str(payload.room)
       : sceneMode === "overnight" ? "场景：过夜 / " + str(payload.place)
       : "场景：日常 / " + str(payload.place);
-    var confirmBody = "这次会用生图接口生成 1 张测试图，可能产生实际费用。\n\n" +
+    var route = chosenTestRoute();
+    if (!route) { toast("请先选好站点和模型", "warn"); return; }
+    Object.assign(payload, route);
+    var confirmBody = "这次会用生图接口生成 1 张测试图，可能产生实际费用。\n" +
+      (route.test_site ? testSiteLabel(route.test_site) + " · " + route.test_model + "（仅本次，不换站或模型）"
+                       : "按常规流程，失败时可能重试并产生多次费用") + "\n\n" +
       sceneLine + "\n城市：" + str(payload.city) + " / " + str(payload.district) +
       "\n画风：" + testStyleLabel(payload.style) + "\n" + costumeLine + "\n" + actionLine +
       (payload.bare_face ? "\n脸部：素颜三视图（卸妆脸参考图）" : "") +
@@ -7051,7 +7373,7 @@
 
   /* ---------------- 标签页与静态事件 ---------------- */
 
-  var TAB_NAMES = ["refs", "test", "material", "world", "events", "schedule"];
+  var TAB_NAMES = ["refs", "test", "stations", "material", "world", "events", "schedule"];
 
   function scheduleTime(value) {
     var match=str(value).match(/(?:T|\s)(\d{2}:\d{2})/);return match?match[1]:str(value);
@@ -7250,6 +7572,7 @@
         body: str(mainRaw.body),
         head: str(mainRaw.head)
       },
+      savedFollowMain: backupRaw.follow_main === true,
       backup_sync_available: raw.backup_sync_available === true,
       backup: {
         follow_main: raw.backup_sync_available === true && backupRaw.follow_main === true,
@@ -8669,7 +8992,254 @@
     if (keepConditions !== true) renderRefConditions();
   }
 
+  async function mountStations(scope, call, onLimits) {
+  const root=scope.querySelector("#sites");
+  async function request(body) {
+    const data=await call(body);
+    if(data.station_error) throw new Error(data.station_error);
+    return data;
+  }
+  function card(site, previous) {
+    const box = scope.querySelector("#card").content.firstElementChild.cloneNode(true);
+    const get = sel => box.querySelector(sel);
+    const primary = site === "primary", name = primary ? "主站" : "副站";
+    const base=get(".base"), key=get(".key"), model=get(".model"), select=get(".catalog");
+    const route=get(".route"), proxy=get(".proxyurl");
+    route.value=previous.proxy_mode || "直连"; proxy.value=previous.proxy_url || "";
+    function showRoute(){
+      get(".proxybox").hidden=route.value!=="自定义代理";
+      get(".routehint").textContent=route.value==="系统代理" ?
+        "使用 AstrBot 所在电脑的系统代理，未配置时直连。请确保代理程序正在运行。" :
+        route.value==="自定义代理" ? "填写代理程序的 HTTP 或混合端口地址，不含账号和密码。请使用可信代理。" :
+        "直接连接本站，不使用系统代理。";
+    }
+    showRoute();
+    const info=get(".info"), search=get(".search"), qzone=get(".qzone"), result=get(".result");
+    let catalog=[], queue=previous.fallbacks.slice();
+    get("h2").textContent=name;
+    get(".save").textContent="保存"+name+"配置";
+    get(".qbox").hidden=!primary;
+    get(".inherit").hidden=primary;
+    const suggestions=get("datalist");
+    if(primary) qzone.setAttribute("list","space-choices");
+    else suggestions.remove();
+    const controls=new Map();
+    base.value=previous.base;
+    model.value=previous.model;
+    model.placeholder=primary ? "选择或手动输入模型 ID" : "留空沿用主站本次请求的模型";
+    qzone.value=previous.qzone;
+    function status(node,text,kind="") {
+      node.textContent=text;
+      node.classList.toggle("warn",kind==="warn");
+      node.classList.toggle("ok",kind==="ok");
+    }
+    function refreshKey() {
+      key.placeholder=previous.has_key && base.value.trim().replace(/\/+$/,"")===previous.base ?
+        "已保存，留空沿用原密钥" : "请输入该站点的密钥";
+    }
+    function missing() {
+      const ids=[model.value.trim(), ...queue, qzone.value.trim()];
+      const absent=[...new Set(ids.filter(id=>id && !catalog.includes(id)))];
+      get(".missing").textContent=catalog.length && absent.length ?
+        "本站未列出以下模型，请核对名称和权限："+absent.join("、") : "";
+    }
+    function syncChoices() {
+      const chosen=model.value.trim();
+      get(".selection").textContent="主力 · "+(chosen || (primary ? "请选择一个模型" : "跟随主站本次请求"));
+      get(".inherit").hidden=primary || !chosen;
+      for (const [id,ui] of controls) {
+        ui.main.checked=chosen===id;
+        ui.alt.checked=queue.includes(id);
+        ui.alt.disabled=ui.main.checked || (!ui.alt.checked && queue.length>=20);
+        ui.row.classList.toggle("active",ui.main.checked);
+      }
+    }
+    function choose(id) {
+      model.value=id;
+      queue=queue.filter(item=>item!==id);
+      order(); status(result,"尚未保存");
+    }
+    get(".inherit").onclick=()=>choose("");
+    function order() {
+      syncChoices();
+      const host=get(".fallbacks");
+      host.replaceChildren();
+      if(!queue.length) {
+        const p=document.createElement("p"); p.textContent="未设置，仅尝试主力模型"; host.append(p);
+      }
+      queue.forEach((id,i)=>{
+        const row=document.createElement("div"); row.className="row order";
+        const span=document.createElement("span"); span.textContent=(i+1)+". "+id; row.append(span);
+        for(const [label,offset] of [["上移",-1],["下移",1],["移除",0]]) {
+          const btn=document.createElement("button"); btn.textContent=label;
+          btn.disabled=!!offset && (i+offset<0 || i+offset>=queue.length);
+          btn.onclick=()=>{
+            const removed=queue.splice(i,1)[0];
+            if(offset) queue.splice(i+offset,0,removed);
+            status(result,"尚未保存"); order();
+          };
+          row.append(btn);
+        }
+        host.append(row);
+      });
+      missing();
+    }
+    function options() {
+      const term=search.value.trim().toLowerCase();
+      const matches=catalog.filter(id=>id.toLowerCase().includes(term));
+      select.replaceChildren(); controls.clear();
+      for (const id of matches) {
+        const row=document.createElement("div");
+        row.className="choice";
+        const title=document.createElement("span");
+        title.textContent=id; row.append(title);
+        function field(type,role) {
+          const label=document.createElement("label");
+          const input=document.createElement("input");
+          input.type=type;
+          if(type==="radio") input.name="main-"+site;
+          input.value=id;
+          input.setAttribute("aria-label",name+" "+role+" "+id);
+          label.title=role+" · "+id;
+          label.append(input); row.append(label);
+          return input;
+        }
+        const main=field("radio","主力"), alt=field("checkbox","备用");
+        main.onchange=()=>{if(main.checked) choose(id);};
+        alt.onchange=()=>{
+          if(alt.checked) add(id);
+          else {queue=queue.filter(item=>item!==id); order(); status(result,"尚未保存");}
+        };
+        controls.set(id,{row,main,alt});
+        select.append(row);
+      }
+      syncChoices();
+      status(info,"显示 "+matches.length+" / "+catalog.length+" 个模型。主力单选，备用可多选。");
+    }
+    function add(value) {
+      const id=value.trim();
+      if(!id || queue.includes(id) || model.value.trim()===id) {
+        status(result,"请输入或选择一个未重复的模型","warn"); return;
+      }
+      if(queue.length>=20) {status(result,"最多选择 20 个备用模型","warn"); return;}
+      queue.push(id); get(".extra").value=""; order(); status(result,"尚未保存");
+    }
+    get(".add").onclick=()=>add(get(".extra").value);
+    search.oninput=options;
+    model.oninput=()=>{syncChoices();missing();status(result,"尚未保存");};
+    qzone.oninput=()=>{missing();status(result,"尚未保存");};
+    base.oninput=key.oninput=proxy.oninput=route.onchange=()=>{
+      showRoute();
+      catalog=[]; controls.clear(); suggestions.replaceChildren(); get(".list").hidden=true; select.replaceChildren(); refreshKey(); missing();
+      status(info,"连接设置已变化，请重新获取模型"); status(result,"尚未保存");
+    };
+    function payload() {return {site,proxy_mode:route.value,proxy_url:proxy.value.trim(),base:base.value.trim(),key:key.value.trim()};}
+    get(".fetch").onclick=async()=>{
+      box.disabled=true; status(info,"正在查询 "+name+" /models …");
+      try {
+        const data=await request({...payload(),action:"station_models"});
+        catalog=data.models;
+        if(primary) suggestions.replaceChildren(...catalog.map(id=>new Option(id,id)));
+        search.value=""; get(".list").hidden=false; options(); missing();
+      } catch(err) {status(info,err.message+(catalog.length?"。下方保留上次列表":""),"warn");}
+      finally {box.disabled=false;}
+    };
+    get(".save").onclick=async()=>{
+      if(queue.includes(model.value.trim())) {status(result,"主力与备用不能重复","warn");return;}
+      if(get(".extra").value.trim()) {status(result,"请先添加或清空备用模型输入框","warn");return;}
+      box.disabled=true; status(result,"正在保存…");
+      try {
+        previous=await request({...payload(),previous,action:"station_save",model:model.value.trim(),
+          fallbacks:queue.slice(),qzone:qzone.value.trim()});
+        key.value=""; base.value=previous.base; refreshKey();
+        status(result,"已保存，下次拍照生效","ok");
+      } catch(err) {status(result,err.message,"warn");}
+      finally {box.disabled=false;}
+    };
+    get(".wipe").onclick=async()=>{
+      if(!get(".confirm-clear").checked) {status(result,"请先勾选确认清除","warn");return;}
+      box.disabled=true;
+      try {
+        const saved=await request({action:"station_clear",site,previous,confirm:true});
+        const fresh=card(site,saved);
+        box.replaceWith(fresh);
+        status(fresh.querySelector(".result"),"地址和密钥已清除","ok");
+      } catch(err) {status(result,err.message,"warn");}
+      finally {box.disabled=false;}
+    };
+    refreshKey(); order();
+    return box;
+  }
+
+  const data=await request({action:"station_settings"});
+  root.replaceChildren(card("primary",data.primary),card("backup",data.backup));
+  const common=scope.querySelector("#common");
+  let previous=data.common;
+  const controls=Object.keys(previous).map(name=>common.querySelector('[name="'+name+'"]'));
+  const note=common.querySelector(".result");
+  for(const input of controls) {
+    if(input.type==="checkbox") input.checked=previous[input.name];
+    else input.value=previous[input.name];
+    input.oninput=()=>{note.textContent="尚未保存";note.className="status result";};
+  }
+  common.hidden=false;
+  common.querySelector(".save").onclick=async()=>{
+    const values={};
+    for(const input of controls) {
+      if(!input.reportValidity()) return;
+      values[input.name]=input.type==="checkbox" ? input.checked :
+        input.type==="number" ? input.valueAsNumber : input.value.trim().toLowerCase().replace(/[×*]/g,"x").replace(/\s/g,"");
+    }
+    common.disabled=true;
+    try {
+      previous=await request({action:"station_common",previous,values});
+      common.querySelector('[name="image_size"]').value=previous.image_size;
+      note.textContent="通用设置已保存"; note.className="status result ok";
+      onLimits(previous.image_max_refs_backup);
+    } catch(err) {note.textContent=err.message;note.className="status result warn";}
+    finally {common.disabled=false;}
+  };
+  }
+
+  let stationsLoaded=false;
+  async function showStations() {
+    if (stationsLoaded || !view) return;
+    const host=$("#station-root");
+    const scope=host.shadowRoot || host.attachShadow({mode:"open"});
+    scope.replaceChildren($("#station-template").content.cloneNode(true));
+    stationsLoaded=true;
+    try {
+      await mountStations(scope, async function(body) {
+        const saved = await api(body);
+        if (!saved.station_error && (body.action === "station_save" || body.action === "station_clear")
+            && $("#t-site").value === body.site) {
+          $("#t-site").value = "auto";
+          loadTestModels(false);
+        }
+        return saved;
+      }, function(limit) {
+        const lib=state.referenceLibrary;
+        if(!lib || lib.backup_sync_available === (limit>1)) return;
+        const draft=collectRefConditions();
+        if(lib.backup_sync_available) lib.savedFollowMain=lib.backup.follow_main;
+        lib.backup_sync_available=limit>1;
+        lib.backup.follow_main=limit>1 && !!lib.savedFollowMain;
+        renderRefSlots();
+        renderRefTakeover();
+        renderRefWall();
+        renderRefConditions(draft);
+      });
+    } catch(err) {
+      stationsLoaded=false;
+      const retry=document.createElement("button");
+      retry.textContent="重新读取站点";
+      retry.onclick=showStations;
+      scope.querySelector("#sites").replaceChildren(document.createTextNode(normalizeError(err)),retry);
+    }
+  }
+
   function selectTab(name) {
+    if(name === "stations") showStations();
     if(name === "schedule") loadSchedule();
     if (TAB_NAMES.indexOf(name) === -1) name = "test";
     $all(".tab").forEach(function (tab) {
@@ -8716,6 +9286,13 @@
     var retry = $("#fatal-retry");
     if (retry) retry.addEventListener("click", function () { init(); });
 
+    $("#t-site").addEventListener("change", function () { loadTestModels(false); });
+    $("#t-model-fetch").addEventListener("click", function () { loadTestModels(true); });
+    $("#t-model").addEventListener("change", function () {
+      $("#t-model-id").hidden = !!this.value;
+      if (!this.value) $("#t-model-id").focus();
+    });
+    $("#t-details").addEventListener("click", toggleTestDetails);
     var testGo = $("#t-go");
     if (testGo) testGo.addEventListener("click", function () { handleTest(testGo); });
     var testCancel = $("#t-cancel");
@@ -9038,6 +9615,7 @@
     }
     await bootstrap({ forceEvents: true, forceSettings: true });
     syncBusyUI();
+    if (!$("#panel-stations").hidden) showStations();
     /* 上次离开时还在跑的生图 / 文本任务，回来后继续接管并提示结果 */
     resumePendingJobs();
   }

@@ -193,6 +193,16 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         use_case = getattr(self, "_photo_use_case", None)
         if use_case is None:
             use_case = self._photo_use_case = PhotoUseCase(self._generate_impl)
+        if selected_style == STYLE_ANIME:
+            prompt = prompt.replace("角色外观必须和参考图完全一致", "角色五官和发型以参考图1为准")
+            prompt += "\n画风与身份以参考图1的二次元角色为准。明朗利落的线条、高对比度赛璐璐明暗、精致面部和清晰眼神，统一为日式二维动漫插画。"
+            if ref and face_ref and not main_refs:
+                main_refs = backup_refs = (ref, face_ref)
+            if face_ref or (pose_image and len(main_refs or ()) > 1):
+                position = 3 if pose_image else 2
+                prompt += (f"\n服装优先级最高：忽略图1原有衣服和服装配饰。按本次穿搭描述绘制，"
+                           f"若有参考图{position}，仅提取该图的服装款式、颜色、层次及配饰，"
+                           "用图1画风重绘，绝不借用服装图的人脸、发型、体型、背景或摄影质感。保留指定的摘帽或脱外套调整。")
         request = PhotoRequest(prompt, model, selected_style,
                                tuple(negative_extra or ()), tuple(extra_images or ()),
                                ref or "", face_ref or "", single_ref or "",
@@ -3117,9 +3127,9 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         if (cue or {}).get("sketch_id") is not None:
             if cos_name:
                 raise ValueError("线稿参考特写暂不与角色参考图混用，请单独选择线稿动作")
-            if style == STYLE_DOLL:
+            if style in (STYLE_DOLL, STYLE_ANIME):
                 return await self._generate_sketch_closeup(
-                    scene, model, look, cue, refs=refs, style=STYLE_DOLL)
+                    scene, model, look, cue, refs=refs, style=style)
             return await self._generate_sketch_closeup(scene, model, look, cue, refs=refs)
         cue_text = self._clean_closeup_cue((cue or {}).get("text"))
         # cos 特写最多两张参考图：她自己 + 角色图，不再额外掺素颜参考图，免得超过站点张数上限
@@ -3144,9 +3154,8 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             explicit_refs = refs is not None
             if explicit_refs:
                 ref, face_ref, single_ref = refs
-                head_only = self._restyle_head_only(scene, style, look)
-                gen_refs = {"ref": ref, "face_ref": face_ref, "single_ref": single_ref,
-                            "head_only": head_only}
+                gen_refs = self._workspace_shot_refs(scene, style, look, refs)
+                head_only = gen_refs["head_only"]
             else:
                 gen_refs = self._generation_refs(scene, style, look)
                 ref, face_ref, single_ref = (gen_refs.get("ref"), gen_refs.get("face_ref"),
@@ -3247,6 +3256,20 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             return await self._generate(
                 prompt, model, STYLE_DOLL, negative,
                 main_refs=(doll_ref,), backup_refs=(doll_ref,), pose_image=pose_image)
+        if style == STYLE_ANIME:
+            if refs is None:
+                chosen = self._generation_refs(scene, style, look)
+                images = chosen["main_refs"]
+            else:
+                images = tuple(x for x in refs[:2] if x)
+            if not images:
+                raise ValueError("请先设置二次元三视图")
+            action = "参考图2仅指导动作和机位，忽略线稿人物的外观和画风"
+            prompt = self._closeup_prompt(scene, model, style, look, {"text": action},
+                                          refs=(images[0], None, images[0]))
+            prompt = await self._scene_adapt_prompt(prompt, scene, look, action)
+            return await self._generate(prompt + "\n" + action, model, style, look.get("negative_extra"),
+                                        main_refs=images, backup_refs=images, pose_image=pose_image)
         style = STYLE_REALISTIC
         if refs is None:
             gen_refs = self._generation_refs(scene, style, look)
@@ -3259,7 +3282,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         main = tuple(gen_refs.get("main_refs") or ())
         backup = tuple(gen_refs.get("backup_refs") or ())
         face = gen_refs.get("face_ref") or ""
-        if refs is None or any(refs):
+        if refs is None or (any(refs) and not face):
             head = self._head_only_refs(scene, style)
             face = (self._ref_sleep_face_image() if self._bare_face_ref_active(scene, style)
                     else face or (head[0] if head else ""))
@@ -3276,7 +3299,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         # Never replace a selected coat with the default outfit on failover.
         # A forced bare face must also survive a retry on another site.
         if not gen_refs.get("head_only") and primary != self._ref_sleep_face_image():
-            if refs is not None and body:
+            if refs is not None and body and not refs[1]:
                 backup_images = self._ref_library().sketch_backup_refs(body) or main_images
             elif refs is None and backup and not self._ref_library().follows_main():
                 if selected:
@@ -3336,8 +3359,7 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         explicit_refs = refs is not None
         if explicit_refs:
             ref, face_ref, single_ref = refs
-            gen_refs = {"ref": ref, "face_ref": face_ref, "single_ref": single_ref,
-                        "head_only": self._restyle_head_only(scene, style, look)}
+            gen_refs = self._workspace_shot_refs(scene, style, look, refs)
         else:
             gen_refs = self._generation_refs(scene, style, look)
             ref, face_ref, single_ref = (gen_refs.get("ref"), gen_refs.get("face_ref"),
@@ -3376,8 +3398,6 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             scene = self._event_photo_scene(life_scene)[0]
             model = str(self._cfg("model", DEFAULT_SELFIE_MODEL))
             style = self._style(style_override)
-            if (cue or {}).get("sketch_id") is not None and style != STYLE_DOLL:
-                style = STYLE_REALISTIC
             await self._ensure_ref_day(scene)
             cos_name = str((cand or {}).get("name") or "")
             char_path = str((cand or {}).get("path") or "")
@@ -4821,7 +4841,9 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         image_transport 按站点直接贴这些图（没有配置时按单站点兜底）。
         """
         selected_style = self._style(style)
-        if selected_style in (STYLE_ANIME, STYLE_DOLL):
+        anime_identity = (self._ref_library().style_image_path(STYLE_ANIME)
+                          if selected_style == STYLE_ANIME else "")
+        if selected_style == STYLE_DOLL or (selected_style == STYLE_ANIME and not anime_identity):
             try:
                 image = self._ref_library().style_image_path(selected_style)
             except Exception:
@@ -4860,6 +4882,14 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
         def condition_path(slot):
             return str((picked.get(slot) or {}).get("path") or "")
 
+        if selected_style == STYLE_ANIME:
+            identity = anime_identity
+            outfit = None if (look or {}).get("restyle") else picked.get("main1")
+            garment = (outfit or {}).get("path") if identity else None
+            images = tuple(x for x in (identity, garment) if x)
+            return dict(plan, main=images, backup=images, explicit=True,
+                        ref=identity or None, face_ref=garment, single_ref=identity or None,
+                        condition=outfit, condition_slot="main1" if garment else "")
         if not configured:
             return plan
         plan["explicit"] = True
@@ -4972,29 +5002,42 @@ class SelfiePlugin(WorkspaceHostMixin, WorldMixin, ImageTransportMixin, Star):
             return custom
         return CONDITION_REF_OUTFIT_TEXT
 
+    def _workspace_shot_refs(self, scene, style, look, refs):
+        """Explicit workbench overrides for ordinary selfies and non-sketch closeups."""
+        body, face, single = refs
+        result = {"ref": body, "face_ref": face, "single_ref": single,
+                  "head_only": self._restyle_head_only(scene, style, look)}
+        if body and self._style(style) == STYLE_REALISTIC and not result["head_only"]:
+            # Explicit slots prevent the single-image fallback from dropping the chosen outfit.
+            main = tuple(dict.fromkeys(x for x in (body, face) if x))
+            if not face or face != self._ref_sleep_face_image():
+                result.update(main_refs=main, backup_refs=main)
+        return result
+
     def _workspace_preview_refs(self, *, bare_face: bool = False,
                                 style: str | None = None,
                                 ref_outfit: dict | None = None) -> tuple | None:
         """生图测试的参考图覆盖；None = 交给当天的规则自动挑。
 
         - 「素颜」勾选：强制用参考图页启用的那张素颜三视图（没启用就报错）；
-        - 选了工作台里起过名字的衣服参考图：主站和副站都贴那张图。
-        这些只在写实风格下生效。
+        - 手选参考图衣服只替换服装，脸部用主站参考图 2，不从日期、温度条件反查。
+        二次元保留角色图，另附服装图。素颜仅用于真人。
         """
+        if self._style(style) == STYLE_ANIME and (ref_outfit or {}).get("path"):
+            identity = self._require_style_reference(STYLE_ANIME)
+            return identity, ref_outfit["path"], identity
         if self._style(style) != STYLE_REALISTIC:
             return None
         outfit = str((ref_outfit or {}).get("path") or "") if isinstance(ref_outfit, dict) else ""
-        if outfit:
-            face = self._ref_sleep_face_image() if bare_face else None
-            return (outfit, face or None, outfit)
-        if not bare_face:
-            return None
-        face = self._ref_sleep_face_image()
-        if not face:
+        face = self._ref_sleep_face_image() if bare_face else None
+        if bare_face and not face:
             raise RuntimeError(
                 "参考图页还没有启用素颜：请到「参考图」页勾上「启用素颜」"
                 "并上传一张素颜三视图")
-        return None, (face or None), None
+        if outfit:
+            face = face or self._ref_slots().get("main2")
+            return outfit, face if face and face != outfit else None, outfit
+        return (None, face, None) if face else None
 
     async def _daily_mean_temp(self, city: str, district: str = ""):
         """查一次所在城市当日平均气温；没坐标、网络失败都返回 None。"""

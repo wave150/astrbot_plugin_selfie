@@ -12,7 +12,9 @@ import time
 import aiohttp
 from astrbot.api import logger
 from .defaults import *
+from .photo_trace import current_test
 from .network import download_public_image, decode_image_base64
+from .station_config import proxy_options, split_fallbacks
 
 class ImageTransportMixin:
     def _api(self) -> tuple[str, str]:
@@ -43,6 +45,9 @@ class ImageTransportMixin:
     def _site_max_refs(self) -> int:
         """当前所有站点里能给到的最多参考图张数（单图站点=1）。"""
         try:
+            trace = current_test.get()
+            if trace and trace.model:
+                return self._image_plan(trace.model)[0][2]
             sites = self._image_sites()
             return max((int(s[2]) for s in sites), default=2) if sites else 2
         except Exception:
@@ -74,41 +79,38 @@ class ImageTransportMixin:
 
 
     def _image_plan(self, model: str) -> list:
-        """Try primary models in order, then the backup once with its own limit."""
+        """Use each station's ordered choices; an empty backup model inherits the request."""
         sites = self._image_sites()
-        if not sites:
-            return []
-        models = [model]
-        for m in self._image_fallback_models():
-            if m and m not in models:
-                models.append(m)
         plan = []
-        base, key, max_refs = sites[0]
-        for m in models:
-            plan.append((base, key, max_refs, m, "primary"))
-        if len(sites) > 1:
-            b2, k2, r2 = sites[1]
-            plan.append((b2, k2, r2, model, "backup"))
+        trace = current_test.get()
+        primary = bool(self._api()[0])
+        for idx, (base, key, limit) in enumerate(sites):
+            if idx == 0 and primary:
+                choices = [model, *self._image_fallback_models()]
+                kind = "primary"
+            else:
+                first = str(self._cfg("model_backup", "") or "").strip() or model
+                raw = str(self._cfg("image_model_fallback_backup", "") or "").strip()
+                choices = [first, *split_fallbacks(raw)]
+                kind = "backup"
+            if trace and trace.site != "auto":
+                if kind != trace.site:
+                    continue
+                choices = [trace.model]
+            plan.extend((base, key, limit, name, kind) for name in dict.fromkeys(choices)
+                        if name and name != "-")
         return plan
 
-
     def _image_targets(self, model: str) -> list:
-        """「站点 × 模型」交替序列：A.主模型 -> B.主模型 -> A.备用1 -> B.备用1 ..."""
-        models = [model]
-        for m in self._image_fallback_models():
-            if m and m not in models:
-                models.append(m)
-        sites = self._image_sites()
-        if not sites:
-            return []
-        return [(b, k, r, m) for m in models for (b, k, r) in sites]
-
+        return [row[:4] for row in self._image_plan(model)]
 
     def _image_fallback_models(self) -> list:
         """主模型抽风时依次降级的备用模型（配置 image_model_fallback，逗号分隔）。"""
         raw = str(self._cfg("image_model_fallback", "") or "").strip()
+        if raw == "-":
+            return []
         if raw:
-            return [x.strip() for x in re.split(r"[,，、\s]+", raw) if x.strip()]
+            return split_fallbacks(raw)
         return list(DEFAULT_IMAGE_FALLBACK_MODELS)
 
 
@@ -146,69 +148,62 @@ class ImageTransportMixin:
                         main_refs: tuple | list | None = None,
                         backup_refs: tuple | list | None = None,
                         pose_image: str = "") -> bytes:
-        api_base, api_key = self._api()
-        if (not api_base or not api_key) and not pose_image:
-            raise RuntimeError("没有配置生图主站地址或密钥")
-        # 只用 OpenAI 兼容接口：主站（模型链）-> 副站（只试一次）
-        if True:
-            plan = self._image_plan(model)
-            if pose_image and not plan:
+        plan = self._image_plan(model)
+        if not plan:
+            if pose_image:
                 raise ValueError("线稿参考特写需要配置可用的生图主站或副站")
-            if pose_image and not api_base:
-                # A backup configured on its own still needs its own reference set.
-                plan = [(*plan[0][:3], model, "backup")]
-            if not plan:
-                plan = [(api_base, api_key, 2, model, "primary")]
-            last_err = None
-            # 两次尝试之间拉开间隔（章鱼是因为请求过频被封的，别再猛打）
+            raise RuntimeError("没有配置生图站地址或密钥")
+        last_err = None
+        # 两次尝试之间拉开间隔（章鱼是因为请求过频被封的，别再猛打）
+        try:
+            gap = float(self._cfg("image_min_gap_seconds", 12))
+        except Exception:
+            gap = 12.0
+        # Explicit requests such as cosplay can bypass the ordinary outfit planner.
+        library_getter = getattr(self, "_ref_library", None)
+        if (main_refs and main_refs != backup_refs and callable(library_getter)
+                and any(kind == "backup" and limit > 1 for _, _, limit, _, kind in plan)
+                and library_getter().follows_main()):
+            backup_refs = main_refs
+        dead_sites = set()
+        for (base, key, max_refs, mdl, kind) in plan:
+            if base in dead_sites:
+                continue
+            wait = gap - (self.clock.time() - float(getattr(self, "_last_img_at", 0) or 0))
+            if wait > 0:
+                await asyncio.sleep(min(wait, gap))
+            self._last_img_at = self.clock.time()
+            host = re.sub(r"^https?://", "", base).split("/")[0]
             try:
-                gap = float(self._cfg("image_min_gap_seconds", 12) or 12)
-            except Exception:
-                gap = 12.0
-            # Explicit requests such as cosplay can bypass the ordinary outfit planner.
-            library_getter = getattr(self, "_ref_library", None)
-            if (main_refs and main_refs != backup_refs and callable(library_getter)
-                    and any(kind == "backup" and limit > 1 for _, _, limit, _, kind in plan)
-                    and library_getter().follows_main()):
-                backup_refs = main_refs
-            dead_sites = set()
-            for (base, key, max_refs, mdl, kind) in plan:
-                if base in dead_sites:
-                    continue
-                wait = gap - (self.clock.time() - float(getattr(self, "_last_img_at", 0) or 0))
-                if wait > 0:
-                    await asyncio.sleep(min(wait, gap))
-                self._last_img_at = self.clock.time()
-                host = re.sub(r"^https?://", "", base).split("/")[0]
-                try:
-                    started = time.monotonic()
-                    # 工作台「参考图」页显式配了站点参考图：按站点直接给，不再自动挑
-                    site_refs = tuple(main_refs or ()) if kind == "primary" \
-                        else tuple(backup_refs or ())
-                    image = await self._generate_openai(
-                        prompt, mdl, base, key, extra_images, style, 1, max_refs,
-                        ref=ref, face_ref=face_ref, single_ref=single_ref,
-                        head_only=head_only, refs=site_refs or None,
-                        **({"pose_image": pose_image} if pose_image else {}),
-                    )
-                    logger.info(
-                        f"[selfie] 生图成功 {host} / {mdl}，用时 {time.monotonic() - started:.1f}s"
-                    )
-                    return image
-                except Exception as e:
-                    # 额度不足 / key 失效：换站换模型都没用，直接上抛
-                    if self._is_quota_error(e) or "HTTP 401" in str(e):
-                        raise
-                    last_err = e
-                    logger.warning(f"[selfie] {host} / {mdl} 失败（{str(e)[:70]}）")
-                    if kind == "backup":
-                        # 用户要求：副站也失败就不重试了
-                        logger.warning("[selfie] 副站也失败，按设置不再重试，直接失败")
-                        raise
-                    if self._is_rate_limit_error(e):
-                        dead_sites.add(base)
-                        logger.warning(f"[selfie] {host} 在限流，跳过这家剩下的尝试")
-            raise last_err or RuntimeError("生图失败")
+                started = time.monotonic()
+                # 工作台「参考图」页显式配了站点参考图：按站点直接给，不再自动挑
+                site_refs = tuple(main_refs or ()) if kind == "primary" \
+                    else tuple(backup_refs or ())
+                suffix = "_backup" if kind == "backup" else ""
+                image = await self._generate_openai(
+                    prompt, mdl, base, key, extra_images, style, 1, max_refs,
+                    ref=ref, face_ref=face_ref, single_ref=single_ref,
+                    head_only=head_only, refs=site_refs or None,
+                    proxy_mode=self._cfg("image_proxy_mode" + suffix, "直连"),
+                    proxy_url=self._cfg("image_proxy_url" + suffix, ""),
+                    **({"test_site": kind, "test_negative": negative_extra}
+                       if current_test.get() is not None else {}),
+                    **({"pose_image": pose_image} if pose_image else {}),
+                )
+                logger.info(
+                    f"[selfie] 生图成功 {host} / {mdl}，用时 {time.monotonic() - started:.1f}s"
+                )
+                return image
+            except Exception as e:
+                # 额度不足 / key 失效：换站换模型都没用，直接上抛
+                if self._is_quota_error(e) or "HTTP 401" in str(e):
+                    raise
+                last_err = e
+                logger.warning(f"[selfie] {host} / {mdl} 失败（{str(e)[:70]}）")
+                if self._is_rate_limit_error(e):
+                    dead_sites.add(base)
+                    logger.warning(f"[selfie] {host} 在限流，跳过这家剩下的尝试")
+        raise last_err or RuntimeError("生图失败")
 
 
 
@@ -260,7 +255,9 @@ class ImageTransportMixin:
                                single_ref: str | None = None,
                                head_only: bool = False,
                                refs: tuple | list | None = None,
-                               pose_image: str = "") -> bytes:
+                               pose_image: str = "",
+                               proxy_mode: str = "直连", proxy_url: str = "",
+                               test_site: str = "", test_negative=None) -> bytes:
         """标准 OpenAI 图片接口：有参考图走 /images/edits，否则 /images/generations。
 
         参考图按风格选：二次元版贴二次元三视图，真人版贴真人三视图（真人版再多贴一张脸部特写）。
@@ -317,14 +314,30 @@ class ImageTransportMixin:
         retryable = {0, 400, 403, 408, 425, 429, 500, 502, 503, 504}
         max_attempts = max(1, int(max_attempts))
         backoff = (4, 8, 16, 24, 36)
-        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+        options = proxy_options(proxy_mode, proxy_url)
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers, **options) as session:
+
+            trace = current_test.get()
+
+            async def send(endpoint, uploads, **kwargs):
+                row = None
+                if trace is not None:
+                    row = trace.record(site=test_site, model=model, prompt=prompt, size=size,
+                                       endpoint=endpoint, uploads=uploads, style=style,
+                                       negative=test_negative)
+                try:
+                    async with session.post(api_base + endpoint, **kwargs) as resp:
+                        if row is not None:
+                            row["http"] = resp.status
+                        return resp.status, await resp.json(content_type=None)
+                except (Exception, asyncio.CancelledError) as exc:
+                    if row is not None:
+                        row["error"] = type(exc).__name__
+                    raise
 
             async def post_generations():
-                async with session.post(
-                    api_base + "/images/generations",
-                    json={"model": model, "prompt": prompt, "size": size, "n": 1},
-                ) as resp:
-                    return resp.status, await resp.json(content_type=None)
+                return await send("/images/generations", (),
+                                  json={"model": model, "prompt": prompt, "size": size, "n": 1})
 
             async def post_edits():
                 form = aiohttp.FormData()
@@ -339,6 +352,7 @@ class ImageTransportMixin:
                 if not pose_image and len(imgs) > max_refs:
                     raise RuntimeError(f"当前服务最多支持 {max_refs} 张参考图，本次需要 {len(imgs)} 张")
                 uploaded = []
+                inputs = []
                 for idx, img_path in enumerate(imgs):
                     try:
                         if pose_uploads is not None:
@@ -352,18 +366,20 @@ class ImageTransportMixin:
                         logger.warning("[selfie] 可选参考图读取失败，跳过该附加图片")
                         continue
                     uploaded.append(img_path)
+                    filename = f"ref{idx}_{os.path.basename(img_path)}"
+                    if trace is not None:
+                        inputs.append((filename, img_bytes))
                     form.add_field(
                         "image[]" if pose_image else "image",
                         img_bytes,
-                        filename=f"ref{idx}_{os.path.basename(img_path)}",
+                        filename=filename,
                         content_type="image/png",
                     )
                 logger.info(
                     "[selfie] Image references in upload order: "
                     + ", ".join(os.path.basename(path) for path in uploaded)
                 )
-                async with session.post(api_base + "/images/edits", data=form) as resp:
-                    return resp.status, await resp.json(content_type=None)
+                return await send("/images/edits", inputs, data=form)
 
             status, data, mode = 0, {}, "generations"
             for attempt in range(1, max_attempts + 1):

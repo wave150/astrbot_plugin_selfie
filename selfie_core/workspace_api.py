@@ -14,10 +14,13 @@ import uuid
 import weakref
 
 from astrbot.api import logger
+from .photo_trace import PhotoTrace, current_test
+from .station_config import _model
 from astrbot.api.web import request, json_response, error_response
 
 _ROUTE = "/astrbot_plugin_selfie/workspace"
-_ACTIONS = frozenset({"bootstrap", "test", "try_costume", "draft_material", "confirm_material",
+_ACTIONS = frozenset({"station_settings", "station_models", "station_save", "station_common", "station_clear",
+                      "bootstrap", "test", "test_stations", "test_details", "test_input", "try_costume", "draft_material", "confirm_material",
                       "initialize_world", "update_material", "delete_material",
                       "draft_city", "confirm_city", "add_city", "save_world", "save_events",
                       "lookup_city", "generate_event_fragment",
@@ -230,6 +233,7 @@ class WorkspaceAPI:
 
     async def _run(self, job, action, payload, owner):
         started = time.monotonic()
+        token = current_test.set(job.get("trace"))
         try:
             async with asyncio.timeout(self.JOB_TIMEOUT):
                 result = await self.service.dispatch(action, payload, owner)
@@ -252,7 +256,10 @@ class WorkspaceAPI:
             logger.error(f'[selfie] 工作台任务失败 action={action}, type={type(exc).__name__}, reason={public_error}')
             job.update(state="error", error=public_error)
         finally:
+            current_test.reset(token)
             job["finished"] = time.monotonic()
+            if "trace" in job:
+                asyncio.get_running_loop().call_later(self.JOB_TTL, self._expire)
 
     def _start(self, action, payload, owner):
         active = [(task, user) for task, user in tuple(_ACTIVE.items()) if not task.done()]
@@ -267,6 +274,24 @@ class WorkspaceAPI:
                "error": None, "finished": None, "task": None,
                "seen": time.monotonic(),
                "cancel_unseen": action in self.IMAGE_ACTIONS}
+        if action == "test":
+            site = payload.pop("test_site", "auto")
+            model = payload.pop("test_model", "")
+            if site not in ("auto", "primary", "backup") or (
+                    model != "" if site == "auto" else not _model(model)):
+                raise _Rejected("请重新选择生图站点和模型")
+            if site != "auto" and not any(
+                    row[4] == site for row in self.host._image_plan(model)):
+                raise _Rejected("所选生图站尚未配置，请先到「生图站点」保存地址和密钥")
+            # Keep one trace per owner, and bound completed traces across owners.
+            for old in self._jobs.values():
+                if old["owner"] == owner:
+                    old.pop("trace", None)
+            completed = [old for old in self._jobs.values()
+                         if old["state"] != "running" and "trace" in old]
+            for old in completed[:-2]:
+                old.pop("trace")
+            job["trace"] = PhotoTrace(site, model)
         self._jobs[job_id] = job
         task = asyncio.create_task(self._run(job, action, payload, owner))
         job["task"] = task
@@ -356,14 +381,31 @@ class WorkspaceAPI:
             self._expire()
             if action in {"test", "try_costume"} and payload.get("confirm_paid") is not True:
                 raise _Rejected("Paid test requires explicit confirmation")
-            if action == "job":
+            if action in {"job", "test_details", "test_input"}:
                 job_id = payload.get("job_id")
                 job = self._jobs.get(job_id) if isinstance(job_id, str) else None
                 if job is None or job["owner"] != owner:
                     raise _Rejected("Job not found", 404)
+                if action != "job":
+                    trace = job.get("trace")
+                    if trace is None:
+                        raise _Rejected("本次测试详情已过期", 404)
+                    if action == "test_input":
+                        data = trace.image(payload.get("index"))
+                        if not data:
+                            raise _Rejected("没有这张输入图", 404)
+                    else:
+                        data = trace.details(job["state"], job["error"])
+                    return json_response({"status": "ok", "data": data})
                 if job["state"] == "running":
                     job["seen"] = time.monotonic()
                 data = {key: job[key] for key in ("state", "result", "error")}
+            elif action == "test_stations":
+                # Separate action so a stale backend cannot silently ignore a paid override.
+                settings = await self.service.dispatch("station_settings", {}, owner)
+                data = {site: {key: settings[site][key] for key in
+                               ("base", "has_key", "model", "fallbacks")}
+                        for site in ("primary", "backup")}
             elif action == "cancel_job":
                 data = self._cancel(payload, owner)
             elif action in _BACKGROUND:
